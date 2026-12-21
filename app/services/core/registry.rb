@@ -3,28 +3,30 @@ module Core
     class Invalid < StandardError; end
     class Stale < StandardError; end
 
-    def initialize(actor)
+    def initialize(actor, authenticated: nil)
       @actor = actor
+      @authenticated = authenticated
+      @snapshot = Snapshot.new(actor, authenticated: authenticated)
     end
 
     def create!(name:, kind:, settings:, dependency_id: nil, bindings: [])
       invalid! unless Resource::KINDS.include?(kind) && name.is_a?(String) &&
         name.strip == name && name.length.between?(1, 120) && !name.match?(/[[:cntrl:]]/)
 
-      Resource.transaction do
-        lock_actor!
+      with_actor! do
         resource = Resource.create!(owner_id: @actor.id, name: name, kind: kind)
         revision = append!(resource, settings, dependency_id, bindings)
-        audit!(resource, "create")
+        audit!(resource, "create", revision.id)
         [resource, revision]
       end
     end
 
     def revise!(id, generation:, settings:, dependency_id: nil, bindings: [])
       change!(id, "edit", generation) do |resource|
-        revision = append!(resource, settings, dependency_id, bindings)
+        permission = permitted("edit").where(id: resource.id)
+        revision = append!(resource, settings, dependency_id, bindings, requiring: permission)
         resource.update!(generation: resource.generation + 1)
-        audit!(resource, "revise")
+        audit!(resource, "revise", revision.id)
         [resource, revision]
       end
     end
@@ -34,9 +36,10 @@ module Core
         invalid! unless positive_id?(revision_id)
 
         revision = Revision.find_by!(resource_id: resource.id, id: revision_id)
-        authorize_use!(revision)
+        permission = permitted("edit").where(id: resource.id)
+        @snapshot.use!([revision.id], lock: true, requiring: permission)
         resource.update!(active_revision_id: revision.id, generation: resource.generation + 1)
-        audit!(resource, "activate")
+        audit!(resource, "activate", revision.id)
         resource
       end
     end
@@ -55,7 +58,8 @@ module Core
       change!(id, "share", generation) do |resource|
         invalid! unless Resource::PERMISSIONS.include?(permission) && (user_id.nil? != group_id.nil?) &&
           positive_id?(user_id || group_id)
-        Resource.permitted(@actor, permission).find(resource.id)
+        sharable = permitted("share").select(:id)
+        permitted(permission).where(id: sharable).find(resource.id)
         attrs = { resource_id: resource.id, permission: permission, user_id: user_id, group_id: group_id }
         revoke ? Grant.where(attrs).delete_all : Grant.find_or_create_by!(attrs)
         resource.update!(generation: resource.generation + 1)
@@ -64,60 +68,63 @@ module Core
     end
 
     def authorize_use!(revision)
-      permitted = Resource.permitted(@actor, "use")
-      queue = [revision]
-      checked = Set.new
-      until queue.empty?
-        dependency = queue.pop
-        next unless checked.add?(dependency.id)
-
-        permitted.find(dependency.resource_id)
-        queue.concat(dependency.dependencies)
-      end
+      @snapshot.use!([revision.id])
       revision
+    end
+
+    def with_actor!
+      Resource.uncached do
+        Resource.transaction(requires_new: true) do
+          lock_actor!
+          yield
+        end
+      end
     end
 
     private
 
     def lock_actor!
-      raise ActiveRecord::RecordNotFound unless @actor && !@actor.is_anonymous? && @actor.is_member_or_higher?
+      raise ActiveRecord::RecordNotFound unless @actor && !@actor.is_anonymous?
+      lock_mode = "FOR NO KEY UPDATE"
+      raise ActiveRecord::RecordNotFound unless User.lock(lock_mode).find(@actor.id).is_member_or_higher?
 
-      Account.lock.find_by!(user_id: @actor.id, state: "active")
+      Account.lock(lock_mode).find_by!(user_id: @actor.id, state: "active")
+      @authenticated&.find_by!(user_id: @actor.id)
+    end
+
+    def permitted(permission)
+      Resource.permitted(@actor, permission, authenticated: @authenticated)
     end
 
     def change!(id, permission, generation)
-      invalid! unless generation.is_a?(Integer) && generation >= 0
+      invalid! unless generation.is_a?(Integer) && generation.between?(0, 2**63 - 2)
 
-      Resource.transaction do
-        lock_actor!
-        resource = Resource.permitted(@actor, permission).lock.find(id)
+      with_actor! do
+        scope = permitted(permission)
+        resource = scope.lock.find(id)
+        scope.find(resource.id)
         raise Stale unless resource.generation == generation
 
         yield resource
       end
     end
 
-    def append!(resource, settings, dependency_id, bindings)
-      settings = validated_settings(resource.kind, settings)
+    def append!(resource, settings, dependency_id, bindings, requiring: nil)
+      RegistryConfig.validate!(resource.kind, settings)
       invalid! unless bindings.is_a?(Array)
 
       if resource.kind == "profile"
-        invalid! unless dependency_id.nil? && bindings.length.between?(1, 16)
-
-        id = Revision.connection.select_value("SELECT nextval(pg_get_serial_sequence('core_revisions', 'id'))")
-        bindings.each do |binding|
-          invalid! unless binding.is_a?(Hash) && binding.keys.sort == %w[model_revision_id priority role] &&
-            binding["role"].is_a?(String) && binding["role"].match?(/\A[a-z][a-z0-9_]{0,31}\z/) &&
-            binding["priority"].is_a?(Integer) && binding["priority"].between?(0, 1000)
-          model = dependency!(binding["model_revision_id"], "model")
-          ProfileBinding.create!(profile_revision_id: id, model_revision_id: model.id,
-            role: binding["role"], priority: binding["priority"])
-        end
+        invalid! unless dependency_id.nil?
+        id = append_bindings!(settings, bindings, requiring: requiring)
       else
         invalid! unless bindings.empty?
         case resource.kind
-        when "model" then dependency!(dependency_id, "connection")
-        when "strategy" then dependency!(dependency_id, "profile")
+        when "model" then dependencies!([dependency_id], "connection", requiring: requiring)
+        when "strategy"
+          profile = dependencies!([dependency_id], "profile", requiring: requiring).first
+          if settings["selection"] == "primary_only"
+            invalid! unless Snapshot.bindings(profile).any? { |binding| binding.fetch("role") == "primary" }
+          end
         else invalid! unless dependency_id.nil?
         end
       end
@@ -128,42 +135,45 @@ module Core
       Revision.create!(attributes)
     end
 
-    def dependency!(id, kind)
-      invalid! unless positive_id?(id)
+    def append_bindings!(settings, bindings, requiring:)
+      invalid! unless bindings.length.between?(1, Snapshot::MAX_BINDINGS)
 
-      authorize_use!(Revision.find_by!(id: id, kind: kind))
+      bindings.each do |binding|
+        invalid! unless binding.is_a?(Hash) && binding.keys.to_set == Set.new(%w[model_revision_id priority role]) &&
+          binding["role"].is_a?(String) && binding["role"].match?(/\A[a-z][a-z0-9_]{0,31}\z/) &&
+          binding["priority"].is_a?(Integer) && binding["priority"].between?(0, 1000)
+      end
+      priorities = bindings.map { |binding| binding.values_at("role", "priority") }
+      models_by_role = bindings.map { |binding| binding.values_at("role", "model_revision_id") }
+      invalid! unless priorities.uniq == priorities && models_by_role.uniq == models_by_role
+
+      models = dependencies!(bindings.pluck("model_revision_id"), "model", requiring: requiring)
+      RegistryConfig.validate_overrides!(settings, models)
+      id = Revision.with_connection do |connection|
+        connection.select_value("SELECT nextval(pg_get_serial_sequence('core_revisions', 'id'))")
+      end
+      bindings.each do |binding|
+        ProfileBinding.create!(binding.merge("profile_revision_id" => id))
+      end
+      id
     end
 
-    def validated_settings(kind, settings)
-      invalid! unless settings.is_a?(Hash)
-      case kind
-      when "connection"
-        invalid! unless settings.keys.sort == %w[credential_ref endpoint protocol] &&
-          settings["protocol"] == "https-json" && settings["endpoint"].is_a?(String) &&
-          settings["endpoint"].bytesize <= 512 && settings["credential_ref"].is_a?(String) &&
-          settings["credential_ref"].match?(/\Asecurity:[a-zA-Z0-9_-]{1,96}\z/)
-        HttpsJson.url(settings["endpoint"])
-      when "model"
-        invalid! unless settings.keys == ["model_code"] && settings["model_code"].is_a?(String) &&
-          settings["model_code"].match?(/\A[a-zA-Z0-9_.\/-]{1,120}\z/)
-      when "profile"
-        invalid! unless settings.empty?
-      when "strategy"
-        invalid! unless settings.keys.sort == %w[semantics_version timeout_seconds] &&
-          settings["semantics_version"] == 1 && settings["timeout_seconds"].is_a?(Integer) &&
-          settings["timeout_seconds"].between?(1, 120)
-      end
-      settings
-    rescue HttpsJson::Error
-      invalid!
+    def dependencies!(ids, kind, requiring:)
+      invalid! unless ids.all? { |id| positive_id?(id) }
+
+      roots = @snapshot.use!(ids, lock: true, requiring: requiring).select { |node| node[:snapshot_depth].zero? }
+      raise ActiveRecord::RecordNotFound unless roots.all? { |root| root.kind == kind }
+
+      roots
     end
 
     def positive_id?(value)
       value.is_a?(Integer) && value.between?(1, 2**63 - 1)
     end
 
-    def audit!(resource, action)
-      AuditEvent.create!(actor_id: @actor.id, resource_id: resource.id, action: action)
+    def audit!(resource, action, revision_id = nil)
+      AuditEvent.create!(actor_id: @actor.id, resource_id: resource.id,
+        action: action, generation: resource.generation, revision_id: revision_id)
     end
 
     def invalid!

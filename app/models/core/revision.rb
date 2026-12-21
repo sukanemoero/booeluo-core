@@ -1,6 +1,7 @@
 module Core
   class Revision < ApplicationRecord
     self.table_name = "core_revisions"
+    self.filter_attributes += [:settings]
 
     belongs_to :resource, class_name: "Core::Resource"
     belongs_to :dependency, class_name: "Core::Revision", optional: true
