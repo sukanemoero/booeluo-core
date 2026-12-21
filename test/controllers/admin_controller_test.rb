@@ -10,29 +10,29 @@ class AdminControllerTest < ActionController::TestCase
   end
 
   def test_index
-    get :index, session: { user_id: 1 }
+    get :index, session: core_session_for(1)
     assert_response :success
   end
 
-  def test_edit_user
-    get :edit_user, session: { user_id: 1 }
+  def test_admin_user_edit_requires_the_operator_boundary
+    get :edit_user, session: core_session_for(1)
     assert_response :success
 
-    post :edit_user, params: { user: { name: "admin", level: 10 } }, session: { user_id: 1 }
-    assert_equal(10, User.find(1).level)
+    level = User.find(1).level
+    post :edit_user, params: { user: { name: "admin", level: 10 } }, session: core_session_for(1)
+    assert_response :forbidden
+    assert_equal level, User.find(1).level
   end
 
-  def test_reset_password
-    setup_action_mailer
-
-    get :reset_password, params: { user: { name: "admin" } }, session: { user_id: 1 }
-    assert_response :success
-
+  def test_legacy_admin_password_reset_is_retired
     admin = User.find(1)
     old_password_hash = admin.password_hash
 
-    post :reset_password, params: { user: { name: "admin" } }, session: { user_id: 1 }
-    admin.reload
-    assert_not_equal(old_password_hash, admin.password_hash)
+    get :reset_password, params: { name: "admin" }, session: core_session_for(1)
+    assert_response :gone
+
+    post :reset_password, params: { user: { name: "admin" } }, session: core_session_for(1)
+    assert_response :gone
+    assert_equal old_password_hash, admin.reload.password_hash
   end
 end

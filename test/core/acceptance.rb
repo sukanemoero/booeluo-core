@@ -9,23 +9,31 @@ class CoreAcceptance < Minitest::Test
     end
     @db = ActiveRecord::Base.connection
     @db.begin_transaction(joinable: false)
+    @operator_env = ENV.to_h.slice("CORE_ACCOUNT_OPERATOR", "CORE_ACCOUNT_OPERATOR_ROLE")
+    ENV.update("CORE_ACCOUNT_OPERATOR" => "enabled", "CORE_ACCOUNT_OPERATOR_ROLE" => @db.select_value("SELECT current_user"))
+    @operator = Core::AccountOperator.new(operator_ref: "acceptance", evidence_ref: "synthetic:ownership")
     suffix = name == "test_concurrent_cas_has_one_winner" ? "-cas" : ""
     @alice = seed_user("alice#{suffix}")
     @bob = seed_user("bob#{suffix}")
-    Core::Account.link_verified!(user_id: @alice.id, issuer: "https://issuer.invalid", subject: "alice-sub#{suffix}")
-    Core::Account.link_verified!(user_id: @bob.id, issuer: "https://issuer.invalid", subject: "bob-sub#{suffix}")
+    @operator.link!(user_id: @alice.id, issuer: "https://issuer.invalid", subject: "alice-sub#{suffix}")
+    @operator.link!(user_id: @bob.id, issuer: "https://issuer.invalid", subject: "bob-sub#{suffix}")
     @registry = Core::Registry.new(@alice)
   end
 
   def teardown
     @db.rollback_transaction if @db&.transaction_open?
+    if @operator_env
+      ENV.delete("CORE_ACCOUNT_OPERATOR")
+      ENV.delete("CORE_ACCOUNT_OPERATOR_ROLE")
+      ENV.update(@operator_env)
+    end
   end
 
   def test_immutable_identity_and_opaque_session
-    assert_equal @alice.id, Core::Identity.user_for("iss" => "https://issuer.invalid", "sub" => "alice-sub").id
+    assert_equal @alice.id, Core::Identity.user_for("iss" => "https://issuer.invalid", "sub" => "alice-sub", "iat" => Time.now.to_i).id
     assert_nil Core::Identity.user_for("iss" => "https://issuer.invalid", "sub" => "alice")
-    assert_raises(ArgumentError) do
-      Core::Account.link_verified!(user_id: @bob.id, issuer: "https://issuer.invalid", subject: "alice-sub")
+    assert_raises(Core::AccountOperator::Conflict) do
+      @operator.link!(user_id: @bob.id, issuer: "https://issuer.invalid", subject: "alice-sub")
     end
     @db.transaction(requires_new: true) do
       assert_raises(ActiveRecord::StatementInvalid) do
@@ -36,9 +44,9 @@ class CoreAcceptance < Minitest::Test
     token = Core::Session.issue!(@alice)
     assert_equal @alice.id, Core::Session.resolve(token).id
     refute Core::Session.exists?(token_digest: token)
-    Core::Account.find(@alice.id).suspend!
+    @operator.suspend!(user_id: @alice.id)
     assert_nil Core::Session.resolve(token)
-    assert_nil Core::Identity.user_for("iss" => "https://issuer.invalid", "sub" => "alice-sub")
+    assert_nil Core::Identity.user_for("iss" => "https://issuer.invalid", "sub" => "alice-sub", "iat" => Time.now.to_i)
   end
 
   def test_registry_cas_denial_and_transitive_dependency
@@ -130,6 +138,7 @@ class CoreAcceptance < Minitest::Test
       issuer: good.fetch("iss"), callback_url: settings.fetch("CORE_OIDC_REDIRECT_URI") }
     with_http_fixture(fixture) do
       assert_equal "alice-sub", oidc.finish(**callback).fetch("sub")
+      assert_raises(Core::Oidc::Error) { oidc.finish(**callback) }
       http = Rack::MockRequest.new(Rails.application)
       base = "https://core.invalid"
       headers = { "REMOTE_ADDR" => "192.0.2.10" }
@@ -175,7 +184,8 @@ class CoreAcceptance < Minitest::Test
       token = JWT.encode(good, key, "RS256", kid: "synthetic")
       assert_raises(Core::Oidc::Error) { oidc.finish(**callback.merge(state: "x" * 43)) }
       assert_raises(Core::Oidc::Error) { oidc.access_token(token, scope: "core.registry.read") }
-      api_claims = good.merge("aud" => "core-api", "client_id" => "synthetic-gateway", "scope" => "core.registry.read")
+      api_claims = good.merge("aud" => "core-api", "client_id" => "synthetic-gateway", "scope" => "core.registry.read",
+        "jti" => "synthetic-access-token")
       api_token = JWT.encode(api_claims, key, "RS256", kid: "synthetic", typ: "at+jwt")
       assert_equal "alice-sub", oidc.access_token(api_token, scope: "core.registry.read").fetch("sub")
       assert_raises(Core::Oidc::Error) { oidc.access_token(api_token, scope: "core.registry.use") }
@@ -185,13 +195,18 @@ class CoreAcceptance < Minitest::Test
         good.merge("exp" => now - 1),
         good.merge("nonce" => "wrong")
       ].each do |claims|
-        token = JWT.encode(claims, key, "RS256", kid: "synthetic")
-        assert_raises(Core::Oidc::Error) { oidc.finish(**callback) }
+        _, fresh_flow = oidc.start
+        token = JWT.encode(claims.merge("nonce" => claims["nonce"] == "wrong" ? "wrong" : fresh_flow.fetch("nonce")),
+          key, "RS256", kid: "synthetic")
+        assert_raises(Core::Oidc::Error) { oidc.finish(**callback.merge(flow: fresh_flow, state: fresh_flow.fetch("state"))) }
       end
-      token = JWT.encode(good, key, "RS256", kid: "unknown")
-      assert_raises(Core::Oidc::Error) { oidc.finish(**callback) }
-      token = JWT.encode(good, OpenSSL::PKey::RSA.generate(2048), "RS256", kid: "synthetic")
-      assert_raises(Core::Oidc::Error) { oidc.finish(**callback) }
+      _, fresh_flow = oidc.start
+      token = JWT.encode(good.merge("nonce" => fresh_flow.fetch("nonce")), key, "RS256", kid: "unknown")
+      assert_raises(Core::Oidc::Error) { oidc.finish(**callback.merge(flow: fresh_flow, state: fresh_flow.fetch("state"))) }
+      _, fresh_flow = oidc.start
+      token = JWT.encode(good.merge("nonce" => fresh_flow.fetch("nonce")),
+        OpenSSL::PKey::RSA.generate(2048), "RS256", kid: "synthetic")
+      assert_raises(Core::Oidc::Error) { oidc.finish(**callback.merge(flow: fresh_flow, state: fresh_flow.fetch("state"))) }
     end
   ensure
     settings&.each_key { |name| ENV.delete(name) }

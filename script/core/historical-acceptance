@@ -1,0 +1,60 @@
+#!/bin/sh
+# Run only against a new disposable database. The historic suite is its own gate.
+set -eu
+test "$#" -eq 2 || { echo "Usage: $0 HISTORICAL_TEST_IMAGE POSTGRES_IMAGE" >&2; exit 2; }
+image=$1
+postgres=$2
+podman="$(dirname "$0")/verify-rootless"
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/core-historical.XXXXXXXX")
+mkdir -m 700 "$scratch/socket"
+name=core-historical-${scratch##*.}
+cleanup() {
+  "$podman" stop --time 3 "$name" >/dev/null 2>&1 || :
+  rm -f "$scratch/local_config.rb" "$scratch/structure.sql"
+  rmdir "$scratch/socket" "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+cat > "$scratch/local_config.rb" <<'CONFIG'
+CONFIG["server_host"] = "core.invalid"
+CONFIG["admin_contact"] = "core-tests@example.invalid"
+CONFIG
+"$podman" run --detach --rm --pull=never --name "$name" --network=none --read-only --image-volume=ignore \
+  --security-opt=no-new-privileges --cap-drop=all --userns=keep-id:uid=1000,gid=1000 --user=1000:1000 \
+  --tmpfs /pgdata:rw,nosuid,nodev,noexec,size=384m,mode=1777 \
+  -v "$scratch/socket:/socket:rw,z" -v "$PWD/db/structure.sql:/legacy.sql:ro" --entrypoint sh "$postgres" -ec '
+    initdb -D /pgdata/db -U corelegacy --no-locale --encoding=UTF8 --auth-local=trust --auth-host=reject >/dev/null
+    exec postgres -D /pgdata/db -c listen_addresses= -c unix_socket_directories=/socket -c unix_socket_permissions=0700
+  '
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  if "$podman" exec "$name" pg_isready -q -h /socket -U corelegacy; then break; fi
+  sleep 1
+done
+"$podman" exec "$name" createdb -h /socket -U corelegacy core_historical_test
+"$podman" exec "$name" psql -Xq -v ON_ERROR_STOP=1 -h /socket -U corelegacy -d core_historical_test -f /legacy.sql
+runner() {
+  "$podman" run --rm --pull=never --network=none --read-only --cap-drop=all --security-opt=no-new-privileges \
+  --userns=keep-id:uid=1000,gid=1000 --user=1000:1000 \
+  --tmpfs /app/tmp:rw,nosuid,nodev,noexec,size=96m,mode=1777,notmpcopyup \
+  --tmpfs /app/log:rw,nosuid,nodev,noexec,size=64m,mode=1777 \
+  --tmpfs /app/public/data:rw,nosuid,nodev,noexec,size=128m,mode=1777 \
+  --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777 \
+  -v "$scratch/socket:/socket:ro,z" -v "$scratch/local_config.rb:/app/config/local_config.rb:ro,Z" \
+  -e PGHOST=/socket -e DATABASE_URL=postgresql:///core_historical_test?user=corelegacy \
+  -e RAILS_ENV=test -e SECRET_KEY_BASE_DUMMY=1 \
+    -v "$scratch/structure.sql:/app/db/structure.sql:ro,z" --entrypoint sh "$image" -ec "$1"
+}
+
+# Rails keeps the historical base snapshot in Git. Produce a current
+# disposable snapshot for test:prepare after running all current migrations.
+cp db/structure.sql "$scratch/structure.sql"
+runner 'bundle exec rails runner "ActiveRecord::Base.connection_pool.migration_context.migrate"'
+"$podman" exec "$name" pg_dump --schema-only --no-privileges --no-owner \
+  -h /socket -U corelegacy -d core_historical_test > "$scratch/structure.sql"
+"$podman" exec "$name" pg_dump --data-only --inserts --no-privileges --no-owner -t schema_migrations \
+  -h /socket -U corelegacy -d core_historical_test >> "$scratch/structure.sql"
+runner '
+  bundle exec rails runner "pool = ActiveRecord::Base.connection_pool; abort \"Pending migrations\" if pool.migration_context.needs_migration?; pool.internal_metadata[:schema_sha1] = Digest::SHA1.file(\"db/structure.sql\").hexdigest"
+  SKIP_JS_BUILD=1 bundle exec rails test
+'

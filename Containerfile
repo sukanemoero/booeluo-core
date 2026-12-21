@@ -24,6 +24,11 @@ RUN npm ci --include=dev
 COPY . .
 RUN DATABASE_URL=postgresql:///core_assets SECRET_KEY_BASE_DUMMY=1 bundle exec rails assets:precompile
 
+FROM build AS historical-tests
+ENV BUNDLE_WITHOUT=production
+RUN bundle install
+USER 1000:1000
+
 FROM base AS runtime
 COPY --from=build /opt/bundle /opt/bundle
 COPY . .

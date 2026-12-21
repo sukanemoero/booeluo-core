@@ -9,10 +9,10 @@ class JobTaskControllerTest < ActionController::TestCase
     get :index
     assert_response :success
 
-    get :show, params: { id: job_task.id }, session: { user_id: 1 }
+    get :show, params: { id: job_task.id }, session: core_session_for(1)
     assert_response :success
 
-    get :restart, params: { id: job_task.id }, session: { user_id: 1 }
+    get :restart, params: { id: job_task.id }, session: core_session_for(1)
     assert_response :success
   end
 end

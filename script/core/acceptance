@@ -59,8 +59,19 @@ db psql -Xq -v ON_ERROR_STOP=1 -h /socket -U coretest -d core_acceptance -c "
     bundle check
     bundle exec rails db:migrate
     bundle exec rails runner test/core/acceptance.rb
+    bundle exec rails runner test/core/account_operations.rb
+    bundle exec rails runner test/core/registry.rb
+    bundle exec rails runner test/core/execution.rb
+    bundle exec rails runner test/core/ingestion.rb
     sh test/core/puma_mtls.sh
   '
+
+if [ -n "${CORE_INGESTION_WORKER_IMAGE:-}" ] || [ -n "${CORE_CLAMD_IMAGE:-}" ] || [ -n "${CORE_CLAMD_SIGNATURES:-}" ]; then
+  script/core/acceptance-ingestion-workers "$core_image" "${CORE_INGESTION_WORKER_IMAGE:?}" \
+    "${CORE_CLAMD_IMAGE:?}" "${CORE_CLAMD_SIGNATURES:?}" "$scratch/socket"
+else
+  echo "Live ingestion workers not requested (set CORE_INGESTION_WORKER_IMAGE, CORE_CLAMD_IMAGE and CORE_CLAMD_SIGNATURES)."
+fi
 
 legacy_rows() {
   db psql -XAt -v ON_ERROR_STOP=1 -h /socket -U coretest -d "$1" -c "
@@ -75,6 +86,19 @@ db createdb -h /socket -U coretest core_restored
 test "$(legacy_rows core_restored)" = "1701|1702|1703|3"
 test "$(db psql -XAt -h /socket -U coretest -d core_restored -c "SELECT count(*) FROM schema_migrations WHERE version LIKE '2026122200000%'")" = "2"
 echo "Legacy user, post and favorite vote survived migration and dump/restore."
+if [ -n "${CORE_INGESTION_WORKER_IMAGE:-}" ]; then
+  for database in core_acceptance core_restored; do
+    verified=$(db psql -XAt -v ON_ERROR_STOP=1 -h /socket -U coretest -d "$database" -c "
+      SELECT count(*) FROM core_ingestions i JOIN users u ON u.id = i.user_id
+      WHERE u.name = 'live_fixture' AND i.post_id IS NOT NULL
+        AND i.sha256 = encode(sha256(i.original), 'hex')
+        AND i.preview_sha256 = encode(sha256(i.preview), 'hex');
+    ")
+    test "$verified" = 1
+  done
+  echo "New native original and preview survived dump/restore with verified SHA-256."
+fi
+
 "$podman" run --rm --pull=never --network=none --read-only --image-volume=ignore \
   --cap-drop=all --security-opt=no-new-privileges --userns=keep-id --user "$uid:$gid" \
   --tmpfs /pgdata:rw,nosuid,nodev,noexec,size=128m,mode=1777 \

@@ -10,7 +10,7 @@ class ArtistControllerTest < ActionController::TestCase
   def test_destroy
     artist = create_artist("bob")
 
-    post :destroy, params: { id: artist.id, commit: "Yes" }, session: { user_id: 1 }
+    post :destroy, params: { id: artist.id, commit: "Yes" }, session: core_session_for(1)
     assert_redirected_to action: "index"
     assert_nil(Artist.find_by_name("bob"))
   end
@@ -18,10 +18,10 @@ class ArtistControllerTest < ActionController::TestCase
   def test_update
     artist = create_artist("bob")
 
-    get :update, params: { id: artist.id }, session: { user_id: 4 }
+    get :update, params: { id: artist.id }, session: core_session_for(4)
     assert_response :success
 
-    post :update, params: { id: artist.id, artist: { name: "monet", urls: "http://monet.com/home\nhttp://monet.com/links\n", alias_names: "claude, oscar", member_names: "john, mary", notes: "Claude Oscar Monet" } }, session: { user_id: 4 }
+    post :update, params: { id: artist.id, artist: { name: "monet", urls: "http://monet.com/home\nhttp://monet.com/links\n", alias_names: "claude, oscar", member_names: "john, mary", notes: "Claude Oscar Monet" } }, session: core_session_for(4)
     artist.reload
     assert_equal("monet", artist.name)
 
@@ -46,10 +46,10 @@ class ArtistControllerTest < ActionController::TestCase
   end
 
   def test_create
-    get :create, session: { user_id: 4 }
+    get :create, session: core_session_for(4)
     assert_response :success
 
-    post :create, params: { artist: { name: "monet", urls: "http://monet.com/home\nhttp://monet.com/links\n", alias_names: "claude, oscar", member_names: "john, mary", notes: "Claude Oscar Monet" } }, session: { user_id: 4 }
+    post :create, params: { artist: { name: "monet", urls: "http://monet.com/home\nhttp://monet.com/links\n", alias_names: "claude, oscar", member_names: "john, mary", notes: "Claude Oscar Monet" } }, session: core_session_for(4)
 
     monet = Artist.find_by_name("monet")
     assert_not_nil(monet)

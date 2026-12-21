@@ -6,19 +6,36 @@ if ! systemctl --user show-environment >/dev/null 2>&1; then
   exit 1
 fi
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/core-quadlet-check.XXXXXXXX")
-# The scratch directory is unique to this invocation; remove only rendered units.
-trap 'rm -f "$scratch"/*.network "$scratch"/*.volume "$scratch"/*.container; rmdir "$scratch"' EXIT
+cleanup() {
+  rm -f "$scratch"/*.network "$scratch"/*.volume "$scratch"/*.container "$scratch/core-app.container.d/ingestion.conf"
+  rmdir "$scratch/core-app.container.d" "$scratch"
+}
+trap cleanup EXIT
+mkdir "$scratch/core-app.container.d"
 for file in deploy/core/*.network deploy/core/*.volume; do
   cp "$file" "$scratch/"
 done
 image=localhost/core-quadlet-validation@sha256:0000000000000000000000000000000000000000000000000000000000000000
-for template in deploy/core/*.container.in; do
-  unit=$(basename "$template" .in)
+render() {
   sed -e "s|@CORE_IMAGE_DIGEST@|$image|g" \
     -e "s|@POSTGRES_IMAGE_DIGEST@|$image|g" \
     -e "s|@CORE_NONSECRET_CONFIG@|$scratch/environment|g" \
     -e "s|@CORE_TMPFS_MATERIAL@|$scratch/app-material|g" \
     -e "s|@CORE_DB_TMPFS_MATERIAL@|$scratch/db-material|g" \
-    -e "s|@CORE_MEDIA@|$scratch/media|g" "$template" > "$scratch/$unit"
+    -e "s|@CORE_MEDIA@|$scratch/media|g" \
+    -e "s|@INGESTION_WORKER_DIGEST@|$image|g" \
+    -e "s|@CLAMAV_IMAGE_DIGEST@|$image|g" \
+    -e "s|@SCANNER_TMPFS_MATERIAL@|$scratch/scan-material|g" \
+    -e "s|@DECODER_TMPFS_MATERIAL@|$scratch/decode-material|g" \
+    -e "s|@SCANNER_SOCKET_DIR@|$scratch/scan-socket|g" \
+    -e "s|@DECODER_SOCKET_DIR@|$scratch/decode-socket|g" \
+    -e "s|@CLAMD_CONFIG@|$scratch/clamd.conf|g" \
+    -e "s|@CLAMD_SIGNATURES@|$scratch/signatures|g" \
+    -e "s|@CLAMD_SOCKET_DIR@|$scratch/clamd-socket|g" "$1"
+}
+for template in deploy/core/*.container.in deploy/core/ingestion/*.container.in; do
+  render "$template" > "$scratch/$(basename "$template" .in)"
 done
-QUADLET_UNIT_DIRS=$scratch systemd-analyze --user --generators=true verify core-app.service core-db.service
+render deploy/core/ingestion/app-ingestion.conf.in > "$scratch/core-app.container.d/ingestion.conf"
+QUADLET_UNIT_DIRS=$scratch systemd-analyze --user --generators=true verify \
+  core-app.service core-db.service clamd.service scan.service decode.service

@@ -14,6 +14,7 @@ jobs:
     env:
       RUBY_IMAGE: docker.io/library/ruby@sha256:f27392919e908fcde59839b4d2f126e520a27a27318266d58c332d4e6c59bdef
       NODE_IMAGE: docker.io/library/node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
+      DEBIAN_IMAGE: docker.io/library/debian@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
       POSTGRES_IMAGE: docker.io/library/postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     steps:
       - uses: actions/checkout@v4
@@ -22,6 +23,7 @@ jobs:
           script/core/verify-rootless pull "$RUBY_IMAGE"
           script/core/verify-rootless pull "$NODE_IMAGE"
           script/core/verify-rootless pull "$POSTGRES_IMAGE"
+          script/core/verify-rootless pull "$DEBIAN_IMAGE"
       - name: Validate public contract and generated units
         run: |
           script/core/verify-quadlets
@@ -34,3 +36,10 @@ jobs:
         run: |
           script/core/verify-rootless build --pull=never --build-arg "RUBY_IMAGE=$RUBY_IMAGE" --build-arg "NODE_IMAGE=$NODE_IMAGE" -t localhost/core-acceptance:"$GITHUB_SHA" .
           script/core/acceptance localhost/core-acceptance:"$GITHUB_SHA" "$POSTGRES_IMAGE"
+      - name: Build and verify isolated decoder
+        run: |
+          worker=localhost/core-ingestion-acceptance:"$GITHUB_SHA"
+          script/core/verify-rootless build --pull=never --build-arg "DEBIAN_IMAGE=$DEBIAN_IMAGE" -f deploy/core/ingestion/worker.build -t "$worker" .
+          script/core/verify-rootless run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
+            -v "$PWD:/workspace:ro" -w /workspace --entrypoint python3 "$worker" -B /workspace/test/core/ingestion_worker.py
