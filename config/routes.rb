@@ -2,6 +2,7 @@ Rails.application.routes.draw do
   post "core/auth/start" => "core/auth#start", as: :core_login
   get "core/auth/callback" => "core/auth#callback"
   get "up" => "rails/health#show"
+  post "core/v1/execution-snapshot" => "core/execution#create"
   scope "core/v1", controller: "core/registry", defaults: { format: :json } do
     get "capabilities", action: :capabilities
     get "readiness", action: :readiness
@@ -9,6 +10,11 @@ Rails.application.routes.draw do
     post "resources", action: :create
     get "resources/:id", action: :show, constraints: { id: /[1-9][0-9]{0,18}/ }
     get "resources/:id/resolution", action: :resolve, constraints: { id: /[1-9][0-9]{0,18}/ }
+    get "resources/:id/snapshot", action: :snapshot, constraints: { id: /[1-9][0-9]{0,18}/ }
+    get "resources/:id/dependencies", action: :dependencies, constraints: { id: /[1-9][0-9]{0,18}/ }
+    get "resources/:id/revisions", action: :history, constraints: { id: /[1-9][0-9]{0,18}/ }
+    get "resources/:id/revisions/:revision_id", action: :revision,
+      constraints: { id: /[1-9][0-9]{0,18}/, revision_id: /[1-9][0-9]{0,18}/ }
     post "resources/:id/revisions", action: :revise, constraints: { id: /[1-9][0-9]{0,18}/ }
     post "resources/:id/activation", action: :activate, constraints: { id: /[1-9][0-9]{0,18}/ }
   end
@@ -19,6 +25,7 @@ Rails.application.routes.draw do
     get "new" => :new, as: :core_manage_new
     get "accounts" => :accounts, as: :core_manage_accounts
     get "groups" => :groups, as: :core_manage_groups
+    get "ingestions" => :ingestions, as: :core_manage_ingestions
     scope "resources/:id", constraints: { id: /[1-9][0-9]{0,18}/ } do
       get "/" => :show, as: :core_manage_resource
       post "revisions" => :revise, as: :core_manage_revise
@@ -300,6 +307,10 @@ Rails.application.routes.draw do
   match "wiki/update(.:format)" => "wiki#update", :via => [ :post, :put ]
   match "wiki/destroy(.:format)" => "wiki#destroy", :via => [ :post, :delete ]
   post "wiki/create(.:format)" => "wiki#create"
+
+  get "data/:variant/:a/:b/:digest.:format" => "core/ingestion#show",
+    constraints: { variant: /image|preview/, a: /[0-9a-f]{2}/, b: /[0-9a-f]{2}/,
+      digest: /[0-9a-f]{32}/, format: /jpg|png|gif|webp/ }
 
   root to: "static#index"
 

@@ -87,7 +87,9 @@ module Core
       invalid! unless bindings.is_a?(Array) && bindings.length <= Snapshot::MAX_BINDINGS
 
       bindings.each do |binding|
-        fields!(binding, %w[model_source_revision_id role priority])
+        invalid! unless binding.is_a?(Hash) &&
+          (%w[model_source_revision_id role priority] - binding.keys).empty? &&
+          (binding.keys - %w[model_source_revision_id role priority required overrides]).empty?
         source_id!(binding.fetch("model_source_revision_id"))
       end
     end
@@ -103,7 +105,8 @@ module Core
       dependency_id = mapped_revision_id(source, row.fetch("dependency_source_revision_id"))
       bindings = row.fetch("bindings").map do |binding|
         binding.except("model_source_revision_id").merge(
-          "model_revision_id" => mapped_revision_id(source, binding.fetch("model_source_revision_id")))
+          "model_revision_id" => mapped_revision_id(source, binding.fetch("model_source_revision_id")),
+          "required" => binding.fetch("required", true), "overrides" => binding.fetch("overrides", {}))
       end
 
       mapping = ResourceMapping.find_by(source: source, source_resource_id: source_resource_id)
@@ -144,7 +147,7 @@ module Core
 
     def assert_unchanged!(revision, settings, dependency_id, bindings)
       recorded = ProfileBinding.where(profile_revision_id: revision.id).limit(Snapshot::MAX_BINDINGS + 1)
-        .map { |binding| binding.attributes.slice("model_revision_id", "role", "priority") }
+        .map { |binding| binding.attributes.slice("model_revision_id", "role", "priority", "required", "overrides") }
       unless revision.settings == settings && revision.dependency_id == dependency_id &&
           recorded.length == bindings.length && recorded.to_set == bindings.to_set
         raise Registry::Stale

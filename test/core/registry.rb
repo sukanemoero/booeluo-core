@@ -116,7 +116,23 @@ class CoreRegistryAcceptance < Minitest::Test
       settings: { "semantics_version" => 1, "timeout_seconds" => 20, "selection" => "primary_only" })
     @registry.activate!(strategy.id, generation: 0, revision_id: revision.id)
 
-    snapshot = Core::Snapshot.payload(@resolver.active!(strategy.id), endpoint: false)
+    @resolver.active!(strategy.id)
+    queries = 0
+    count = lambda do |_, _, _, _, payload|
+      queries += 1 if payload[:sql].lstrip.start_with?("WITH RECURSIVE")
+    end
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    snapshot = ActiveSupport::Notifications.subscribed(count, "sql.active_record") do
+      payload = nil
+      Core::Revision.uncached do
+        10.times { payload = Core::Snapshot.payload(@resolver.active!(strategy.id), endpoint: false) }
+      end
+      payload
+    end
+    per_snapshot_ms = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 100
+    puts format("Synthetic warm 34-node snapshots: %d graph statements / 10 requests, %.2f ms average.",
+      queries, per_snapshot_ms)
+    assert_equal 10, queries
     assert_equal 34, snapshot.fetch(:revisions).length
     assert_equal bindings, snapshot.fetch(:revisions).second.fetch(:bindings)
   end

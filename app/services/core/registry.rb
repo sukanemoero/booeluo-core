@@ -119,7 +119,9 @@ module Core
       else
         invalid! unless bindings.empty?
         case resource.kind
-        when "model" then dependencies!([dependency_id], "connection", requiring: requiring)
+        when "model"
+          connection = dependencies!([dependency_id], "connection", requiring: requiring).first
+          RegistryConfig.validate_connection_capabilities!(settings, RegistryConfig.validate!("connection", connection.settings))
         when "strategy"
           profile = dependencies!([dependency_id], "profile", requiring: requiring).first
           if settings["selection"] == "primary_only"
@@ -139,7 +141,9 @@ module Core
       invalid! unless bindings.length.between?(1, Snapshot::MAX_BINDINGS)
 
       bindings.each do |binding|
-        invalid! unless binding.is_a?(Hash) && binding.keys.to_set == Set.new(%w[model_revision_id priority role]) &&
+        invalid! unless binding.is_a?(Hash) && (%w[model_revision_id priority role] - binding.keys).empty? &&
+           (binding.keys - %w[model_revision_id priority role required overrides]).empty? &&
+           [true, false].include?(binding.fetch("required", true)) &&
           binding["role"].is_a?(String) && binding["role"].match?(/\A[a-z][a-z0-9_]{0,31}\z/) &&
           binding["priority"].is_a?(Integer) && binding["priority"].between?(0, 1000)
       end
@@ -148,7 +152,14 @@ module Core
       invalid! unless priorities.uniq == priorities && models_by_role.uniq == models_by_role
 
       models = dependencies!(bindings.pluck("model_revision_id"), "model", requiring: requiring)
-      RegistryConfig.validate_overrides!(settings, models)
+      by_id = models.index_by(&:id)
+      invalid! if bindings.none? { |binding| binding.fetch("required", true) }
+      bindings.each do |binding|
+        overrides = binding.fetch("overrides", {})
+        RegistryConfig.validate_parameters!(overrides)
+        effective = settings.fetch("overrides", {}).merge(overrides)
+        RegistryConfig.validate_overrides!({ "overrides" => effective }, [by_id.fetch(binding.fetch("model_revision_id"))])
+      end
       id = Revision.with_connection do |connection|
         connection.select_value("SELECT nextval(pg_get_serial_sequence('core_revisions', 'id'))")
       end

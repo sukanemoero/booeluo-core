@@ -44,7 +44,11 @@ module Core
     end
 
     def self.bindings(revision)
-      JSON.parse(revision[:snapshot_bindings])
+      JSON.parse(revision[:snapshot_bindings]).map do |binding|
+        binding.delete("required") if binding["required"] == true
+        binding.delete("overrides") if binding["overrides"] == {}
+        binding
+      end
     end
 
     def self.immutable(value)
@@ -101,7 +105,7 @@ module Core
 
     def profile_bindings(parent)
       <<~SQL
-        SELECT model_revision_id, role, priority
+        SELECT model_revision_id, role, priority, required, overrides
         FROM core_profile_bindings
         WHERE profile_revision_id = #{parent}.id AND #{parent}.kind = 'profile'
         ORDER BY role, priority

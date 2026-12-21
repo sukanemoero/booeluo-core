@@ -77,20 +77,29 @@ module Core
     end
 
     def access_token(token, scope:)
-      audience = ENV["CORE_OIDC_API_AUDIENCE"].presence
-      raise Error, "invalid API audience" unless audience && audience != @client
+      scoped_access_token(token, scope: scope, audience: ENV["CORE_OIDC_API_AUDIENCE"],
+        clients: ENV["CORE_OIDC_API_CLIENTS"])
+    end
+
+    def execution_token(token, scope:)
+      scoped_access_token(token, scope: scope, audience: ENV["CORE_OIDC_EXECUTION_AUDIENCE"],
+        clients: ENV["CORE_OIDC_EXECUTION_CLIENTS"])
+    end
+
+    private
+
+    def scoped_access_token(token, scope:, audience:, clients:)
+      raise Error, "invalid API audience" unless audience.present? && audience != @client
 
       claims = verify(token, audience: audience, type: :access)
       unless claims["client_id"].is_a?(String) &&
-          ENV.fetch("CORE_OIDC_API_CLIENTS", "").split.include?(claims["client_id"]) &&
+          clients.to_s.split.include?(claims["client_id"]) &&
           claims["jti"].is_a?(String) && claims["jti"].bytesize.between?(1, 255) &&
           claims["scope"].is_a?(String) && claims["scope"].split.include?(scope)
         raise Error, "insufficient API scope"
       end
       claims
     end
-
-    private
 
     def verify(token, audience:, type:)
       raise Error, "invalid token" unless token.is_a?(String) && token.bytesize.between?(1, 8192)

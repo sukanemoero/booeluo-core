@@ -28,7 +28,7 @@ module Core
 
     def capabilities
       render json: { version: "1", authentication_configured: Oidc.configured?,
-        resource_registry: true, registry_snapshots: true, service_delegation: false,
+        resource_registry: true, registry_snapshots: true, service_delegation: ExecutionGrant.configured?,
         ingestion: IngestionGate.available? }
     end
 

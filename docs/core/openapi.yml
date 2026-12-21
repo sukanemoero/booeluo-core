@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
-  title: Booeluo Core registry
-  version: 1.0.0
+  title: Booeluo Core
+  version: 1.1.0
 servers:
   - url: /core/v1
 paths:
@@ -15,11 +15,12 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [version, authentication_configured, resource_registry, service_delegation, ingestion]
+                required: [version, authentication_configured, resource_registry, registry_snapshots, service_delegation, ingestion]
                 properties:
                   version: { type: string, const: '1' }
                   authentication_configured: { type: boolean }
                   resource_registry: { type: boolean }
+                  registry_snapshots: { type: boolean }
                   service_delegation: { type: boolean }
                   ingestion: { type: boolean }
   /readiness:
@@ -35,6 +36,15 @@ paths:
       security: [{ BrowserSession: [] }, { AccessToken: [] }]
       description: Requires view permission; bearer scope core.registry.read.
       parameters:
+        - name: kind
+          in: query
+          schema: { $ref: '#/components/schemas/Kind' }
+        - name: q
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 120 }
+        - name: state
+          in: query
+          schema: { type: string, enum: [draft, active, archived] }
         - name: after
           in: query
           schema: { type: string, pattern: '^[0-9]{1,19}$' }
@@ -108,6 +118,28 @@ paths:
   /resources/{id}/revisions:
     parameters:
       - $ref: '#/components/parameters/ResourceId'
+    get:
+      operationId: listRegistryRevisions
+      description: Requires resource view permission. Cursor pagination returns up to 50 entries.
+      security: [{ BrowserSession: [] }, { AccessToken: [] }]
+      parameters:
+        - name: after
+          in: query
+          schema: { type: string, pattern: '^[0-9]{1,19}$' }
+      responses:
+        '200':
+          description: Revision history with a nullable cursor
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next]
+                properties:
+                  items: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/RevisionSummary' } }
+                  next: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
     post:
       operationId: appendRevision
       security: [{ BrowserSession: [], CSRF: [] }]
@@ -154,6 +186,109 @@ paths:
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
+  /execution-snapshot:
+    post:
+      operationId: redeemExecutionGrant
+      description: Redeem a single-use Security grant for the exact active Strategy revision and job. Disabled until separate execution audience and client configuration are present.
+      security: [{ ExecutionAccessToken: [] }]
+      responses:
+        '200':
+          description: Authorized execution configuration with opaque credential references, identified by a deterministic snapshot digest
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExecutionSnapshot' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /resources/{id}/snapshot:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+    get:
+      operationId: getRegistrySnapshot
+      description: Uses the active revision and requires transitive use permission. Provider endpoints and credential references are withheld.
+      security: [{ BrowserSession: [] }, { AccessToken: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Snapshot' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /resources/{id}/dependencies:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+    get:
+      operationId: getRegistryDependencies
+      description: Requires transitive view permission. Without a revision query, reads the active snapshot. Provider credential references are withheld.
+      security: [{ BrowserSession: [] }, { AccessToken: [] }]
+      parameters:
+        - in: query
+          name: revision_id
+          schema: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
+      responses:
+        '200': { $ref: '#/components/responses/Snapshot' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /resources/{id}/revisions/{revision_id}:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: revision_id
+        in: path
+        required: true
+        schema: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
+    get:
+      operationId: getRegistryRevision
+      description: Requires view permission on the revision's resource and dependencies.
+      security: [{ BrowserSession: [] }, { AccessToken: [] }]
+      responses:
+        '200':
+          description: Authorized revision details without credential references
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RegistryRevision' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /post/create.json:
+    servers:
+      - url: /
+    post:
+      operationId: uploadNativeImage
+      description: Direct file only; disabled unless isolated scanner and decoder are configured. The complete multipart request must fit the 1 MiB Puma limit.
+      security: [{ BrowserSession: [], CSRF: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: ['post[file]']
+              properties:
+                'post[file]': { type: string, format: binary }
+                'post[tags]': { type: string }
+                'post[rating]': { type: string, enum: [Safe, Questionable, Explicit, s, q, e] }
+      responses:
+        '200':
+          description: Published or previously committed native post
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, post_id, operation_id, sha256, location]
+                properties:
+                  success: { type: boolean, const: true }
+                  post_id: { type: integer, minimum: 1 }
+                  operation_id: { type: string, format: uuid }
+                  sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+                  location: { type: string }
+        '403': { description: Forbidden }
+        '409': { description: Duplicate original or conflicting idempotency key }
+        '413': { description: Request exceeds the server limit }
+        '422': { description: Unprocessable image or parameters }
+        '429': { description: Admission or native upload limit exceeded }
+        '503': { description: Secure ingestion unavailable }
 components:
   parameters:
     ResourceId:
@@ -169,7 +304,17 @@ components:
       description: The suffix depends on the configured Core app name.
     CSRF: { type: apiKey, in: header, name: X-CSRF-Token }
     AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
+    ExecutionAccessToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Separate audience and allowlisted client; requires core.registry.execute and a short-lived single-use job/revision grant.
   responses:
+    Snapshot:
+      description: A bounded graph of immutable revisions authorized in a single database statement
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RegistrySnapshot' }
     Resource:
       description: Resource metadata without settings
       content:
@@ -212,6 +357,7 @@ components:
         name: { type: string }
         generation: { type: integer, minimum: 0 }
         active_revision_id: { type: [integer, 'null'], minimum: 1 }
+        archived_at: { type: [string, 'null'], format: date-time }
     RevisionInput:
       type: object
       required: [settings]
@@ -238,6 +384,11 @@ components:
               properties:
                 semantics_version: { const: 1 }
                 timeout_seconds: { type: integer, minimum: 1, maximum: 120 }
+                max_attempts: { type: integer, minimum: 1, maximum: 5 }
+                retry_backoff_ms: { type: integer, minimum: 0, maximum: 60000 }
+                max_concurrency: { type: integer, minimum: 1, maximum: 16 }
+                budget_tokens: { type: integer, minimum: 1, maximum: 1048576 }
+                selection: { type: string, enum: [ordered, primary_only] }
         dependency_id:
           description: Connection revision for models, profile revision for strategies
           type: [integer, 'null']
@@ -246,11 +397,92 @@ components:
           description: Required for profiles only (1–16 entries). Other kinds require an empty or missing list.
           type: array
           maxItems: 16
+          items: { $ref: '#/components/schemas/Binding' }
+    RegistrySnapshot:
+      type: object
+      required: [resource_id, revision_id, kind, revisions]
+      properties:
+        resource_id: { type: integer, minimum: 1 }
+        revision_id: { type: integer, minimum: 1 }
+        kind: { $ref: '#/components/schemas/Kind' }
+        revisions:
+          type: array
+          maxItems: 34
+          items: { $ref: '#/components/schemas/RegistryRevision' }
+    RevisionSummary:
+      type: object
+      required: [id, resource_id, kind, created_at]
+      properties:
+        id: { type: integer, minimum: 1 }
+        resource_id: { type: integer, minimum: 1 }
+        kind: { $ref: '#/components/schemas/Kind' }
+        created_at: { type: string, format: date-time }
+    RegistryRevision:
+      allOf:
+        - $ref: '#/components/schemas/RevisionSummary'
+        - type: object
+          required: [settings, dependency_id, bindings]
+          properties:
+            settings: { type: object }
+            dependency_id: { type: [integer, 'null'], minimum: 1 }
+            bindings: { type: array, maxItems: 16, items: { $ref: '#/components/schemas/Binding' } }
+    Binding:
+      type: object
+      required: [model_revision_id, role, priority]
+      additionalProperties: false
+      properties:
+        model_revision_id: { type: integer, minimum: 1 }
+        role: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$' }
+        priority: { type: integer, minimum: 0, maximum: 1000 }
+        required: { type: boolean, default: true }
+        overrides: { $ref: '#/components/schemas/Parameters' }
+    Parameters:
+      type: object
+      additionalProperties: false
+      properties:
+        temperature: { type: number, minimum: 0, maximum: 2 }
+        top_p: { type: number, exclusiveMinimum: 0, maximum: 1 }
+        max_output_tokens: { type: integer, minimum: 1, maximum: 1048576 }
+    Capabilities:
+      type: array
+      maxItems: 6
+      uniqueItems: true
+      items:
+        type: string
+        enum: [chat, embeddings, image_generation, vision, speech_to_text, text_to_speech]
+    ExecutionSnapshot:
+      type: object
+      required: [schema_version, strategy_resource_id, strategy_revision_id, job_id, snapshot_id, precedence, revisions, effective_bindings]
+      properties:
+        schema_version: { type: integer, const: 1 }
+        strategy_resource_id: { type: integer, minimum: 1 }
+        strategy_revision_id: { type: integer, minimum: 1 }
+        job_id: { type: string }
+        snapshot_id: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+        precedence: { type: array, items: { type: string } }
+        effective_bindings:
+          type: array
+          maxItems: 16
           items:
             type: object
-            required: [model_revision_id, role, priority]
-            additionalProperties: false
+            required: [model_revision_id, role, priority, effective_parameters]
             properties:
               model_revision_id: { type: integer, minimum: 1 }
-              role: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$' }
-              priority: { type: integer, minimum: 0, maximum: 1000 }
+              role: { type: string }
+              priority: { type: integer, minimum: 0 }
+              required: { type: boolean, default: true }
+              overrides: { $ref: '#/components/schemas/Parameters' }
+              effective_parameters: { $ref: '#/components/schemas/Parameters' }
+        revisions:
+          type: array
+          maxItems: 34
+          items:
+            type: object
+            required: [id, resource_id, kind, settings, dependency_id, bindings]
+            properties:
+              id: { type: integer, minimum: 1 }
+              resource_id: { type: integer, minimum: 1 }
+              kind: { $ref: '#/components/schemas/Kind' }
+              settings: { type: object }
+              dependency_id: { type: [integer, 'null'], minimum: 1 }
+              bindings: { type: array, maxItems: 16, items: { $ref: '#/components/schemas/Binding' } }

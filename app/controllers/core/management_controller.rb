@@ -58,6 +58,14 @@ module Core
       redirect_to core_manage_resource_path(resource.id), status: :see_other
     end
 
+    def ingestions
+      @ingestion = IngestionGate.available?
+      @uploads = Ingestion.where(user_id: @current_user.id)
+        .select(:id, :created_at, :expires_at, :post_id, :file_ext, :byte_count)
+        .order(created_at: :desc).limit(30)
+      @failures = IngestionFailure.where(user_id: @current_user.id).order(bucket: :desc, id: :desc).limit(30)
+    end
+
     def accounts
       @accounts, @next = paginate(Account.includes(:user), key: :user_id)
       @identities = Identity.where(user_id: @accounts.map(&:user_id)).group(:user_id).count
@@ -96,11 +104,16 @@ module Core
     end
 
     def accessible(verb)
-      Resource.permitted(@current_user, verb)
+      Resource.permitted(@current_user, verb, authenticated: authenticated_scope)
     end
 
     def registry
-      Registry.new(@current_user)
+      Registry.new(@current_user, authenticated: authenticated_scope)
+    end
+
+    def authenticated_scope
+      Session.for_token(session[:core_token])
+        .where("expires_at > statement_timestamp() AND idle_until > statement_timestamp()")
     end
 
     def revision_fields
