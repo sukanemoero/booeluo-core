@@ -84,10 +84,24 @@ assert scan(sample) is None, "ClamAV did not detect the harmless EICAR test stri
 print("ClamAV rejected the EICAR antivirus fixture with fresh official definitions.")
 '
 
-"$podman" run --rm --pull=never --network=none --read-only --cap-drop=all --security-opt=no-new-privileges \
+run_core() {
+  "$podman" run --rm --pull=never --network=none --read-only --cap-drop=all --security-opt=no-new-privileges \
   --userns=keep-id:uid=1000,gid=1000 --user=1000:1000 --tmpfs /app/tmp:rw,nosuid,nodev,noexec,size=96m,mode=1777 \
   --tmpfs /tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777 -v "$database:/socket:ro,z" \
   -v "$scratch/app:/run/core:ro,Z" -v "$scratch/scan.sockdir:/run/core/scan:ro,z" \
   -v "$scratch/decode.sockdir:/run/core/decode:ro,z" -e PGHOST=/socket \
   -e DATABASE_URL=postgresql:///core_acceptance?user=coretest -e SECRET_KEY_BASE_DUMMY=1 -e CORE_DIRECT_INGESTION=1 \
-  --entrypoint bundle "$core" exec rails runner test/core/ingestion_live.rb
+  --entrypoint bundle "$core" exec rails runner "$@"
+}
+run_core test/core/ingestion_live.rb
+"$podman" stats --no-stream --format '{{.Name}} memory={{.MemUsage}} pids={{.PIDs}}' \
+  "core-worker-clamd-$id" "core-worker-scan-$id" "core-worker-decode-$id"
+"$podman" stop --time 3 "core-worker-scan-$id" >/dev/null
+test ! -S "$scratch/scan.sockdir/worker.sock"
+run_core test/core/ingestion_recovery.rb offline
+start_worker scan -v "$scratch/clamd:/run/clamd:ro,z"
+for attempt in 1 2 3 4 5; do
+  if [ -S "$scratch/scan.sockdir/worker.sock" ]; then break; fi
+  sleep 1
+done
+run_core test/core/ingestion_recovery.rb online
