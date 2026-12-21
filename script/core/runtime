@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+# Production material is mounted into tmpfs by the operator/host secret agent.
+# Do not attempt key generation, TLS downgrade or automatic migrations.
+for file in core_session_key core_database_url core_tls_cert core_tls_key core_tls_ca; do
+  test -s "/run/core/$file" || { echo "Missing runtime material: $file" >&2; exit 1; }
+done
+test -n "${CORE_PUBLIC_HOST:-}" || { echo "Missing CORE_PUBLIC_HOST" >&2; exit 1; }
+test -z "${MB_DATABASE_URL:-}" || { echo "MB_DATABASE_URL is unsupported in Core runtime" >&2; exit 1; }
+export SECRET_KEY_BASE="$(cat /run/core/core_session_key)"
+export DATABASE_URL="$(cat /run/core/core_database_url)"
+case "$DATABASE_URL" in
+  postgres://*|postgresql://*) ;;
+  *) echo "Expected PostgreSQL runtime URL" >&2; exit 1 ;;
+esac
+# libpq must verify the server name and trust chain, even when libpq defaults change.
+bundle exec ruby -r uri -e '
+  config = URI.parse(ENV.fetch("DATABASE_URL"))
+  options = URI.decode_www_form(config.query.to_s)
+  modes = options.select { |key, _| key == "sslmode" }.map(&:last)
+  certs = options.select { |key, _| key == "sslrootcert" }.map(&:last)
+  abort "Database URL must require verified TLS" unless config.host &&
+    modes == ["verify-full"] && certs.one? && certs.first.start_with?("/run/core/") &&
+    File.readable?(certs.first)
+'
+export CORE_RUNTIME=1
+exec "$@"

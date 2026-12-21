@@ -1,0 +1,13 @@
+.git
+.serena
+node_modules
+tmp
+log
+storage
+public/data
+public/assets
+config/credentials*
+config/master.key
+config/local_config.rb
+config/database.yml
+.env*

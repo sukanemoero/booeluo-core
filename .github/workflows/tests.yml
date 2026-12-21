@@ -1,56 +1,28 @@
-name: Tests
-on: [push, pull_request]
+name: Core rootless acceptance
+on:
+  workflow_dispatch:
 
-env:
-  RAILS_ENV: test
+permissions:
+  contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-
-    services:
-      postgres:
-        image: postgres:18
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
-      memcached:
-        image: memcached:alpine
-        ports: ['11211:11211']
-
+  core:
+    # Provision a clean disposable worker for each run; never run untrusted PRs
+    # on a persistent host with access to deployment credentials or images.
+    runs-on: [self-hosted, linux, rootless-podman, ephemeral]
+    timeout-minutes: 30
+    env:
+      RUBY_IMAGE: docker.io/library/ruby@sha256:f27392919e908fcde59839b4d2f126e520a27a27318266d58c332d4e6c59bdef
+      NODE_IMAGE: docker.io/library/node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
+      POSTGRES_IMAGE: docker.io/library/postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     steps:
-    - uses: actions/checkout@v4
-
-    - name: Install additional packages
-      run: |
-        sudo apt-get update
-        sudo apt-get install imagemagick
-
-    - uses: actions/setup-node@v4
-      with:
-        cache: npm
-
-    - run: npm install
-
-    - uses: ruby/setup-ruby@v1
-      with:
-        ruby-version: 3.4
-        bundler-cache: true
-
-    - name: Setup environment
-      run: ./script/gh-action-prepare
-
-    #- name: Lint assets
-    #  run: npm run lint
-
-    - name: Build assets
-      run: bundle exec rails assets:precompile
-
-    - name: Run test
-      run: bundle exec rails test
+      - uses: actions/checkout@v4
+      - name: Pull the reviewed bases
+        run: |
+          script/core/verify-rootless pull "$RUBY_IMAGE"
+          script/core/verify-rootless pull "$NODE_IMAGE"
+          script/core/verify-rootless pull "$POSTGRES_IMAGE"
+      - name: Build and test Core
+        run: |
+          script/core/verify-rootless build --pull=never --build-arg "RUBY_IMAGE=$RUBY_IMAGE" --build-arg "NODE_IMAGE=$NODE_IMAGE" -t localhost/core-acceptance:"$GITHUB_SHA" .
+          script/core/acceptance localhost/core-acceptance:"$GITHUB_SHA" "$POSTGRES_IMAGE"

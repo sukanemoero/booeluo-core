@@ -1,0 +1,27 @@
+[Unit]
+Description=Booeluo Core PostgreSQL (pre-provisioned encrypted data)
+
+[Container]
+Image=@POSTGRES_IMAGE_DIGEST@
+ContainerName=booeluo-core-db
+User=999:999
+UserNS=keep-id:uid=999,gid=999
+Network=core-db.network
+NetworkAlias=core-db
+Volume=core-db.volume:/var/lib/postgresql:Z
+Volume=@CORE_DB_TMPFS_MATERIAL@:/run/core:ro,Z
+ReadOnly=true
+Tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777
+DropCapability=ALL
+NoNewPrivileges=true
+PodmanArgs=--ulimit core=0:0 --pids-limit=160 --memory=1g --cpus=2
+Entrypoint=postgres
+Exec=-D /var/lib/postgresql/18/docker -c config_file=/run/core/postgresql.conf
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60
+
+[Install]
+WantedBy=default.target

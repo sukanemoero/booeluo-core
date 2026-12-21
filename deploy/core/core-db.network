@@ -1,0 +1,4 @@
+[Network]
+NetworkName=booeluo-core-db
+Internal=true
+DisableDNS=false

@@ -1,0 +1,75 @@
+#!/bin/sh
+# Test against a new synthetic database. Inputs are already pulled/built image refs.
+set -eu
+test "$#" -eq 2 || { echo "Usage: $0 CORE_IMAGE POSTGRES_IMAGE" >&2; exit 2; }
+core_image=$1
+pg_image=$2
+podman="$(dirname "$0")/verify-rootless"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/core-acceptance.XXXXXXXX")"
+mkdir -m 700 "$scratch/socket"
+pg="core-acceptance-${scratch##*.}"
+cleanup() {
+  "$podman" stop --time 3 "$pg" >/dev/null 2>&1 || :
+  rm -f "$scratch/core.dump"
+  rmdir "$scratch/socket" "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+uid=$(id -u)
+gid=$(id -g)
+"$podman" run --detach --rm --pull=never --name "$pg" --network=none --read-only \
+  --cap-drop=all --security-opt=no-new-privileges --userns=keep-id --user "$uid:$gid" \
+  --tmpfs /pgdata:rw,nosuid,nodev,size=384m,mode=1777 \
+  -v "$scratch/socket:/socket:rw,z" -v "$PWD/db/structure.sql:/legacy.sql:ro" \
+  --entrypoint sh "$pg_image" -ec '
+    initdb -D /pgdata/db -U coretest --no-locale --encoding=UTF8 --auth-local=trust --auth-host=reject >/dev/null
+    exec postgres -D /pgdata/db -c listen_addresses= -c unix_socket_directories=/socket -c unix_socket_permissions=0700
+  '
+db() {
+  "$podman" exec "$pg" "$@"
+}
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  db pg_isready -q -h /socket -U coretest && break
+  sleep 1
+done
+db createdb -h /socket -U coretest core_acceptance
+db psql -Xq -v ON_ERROR_STOP=1 -h /socket -U coretest -d core_acceptance -f /legacy.sql
+db psql -Xq -v ON_ERROR_STOP=1 -h /socket -U coretest -d core_acceptance -c "
+  INSERT INTO users (id, name, name_normalized, password_hash, level)
+    VALUES (1701, 'core_legacy', 'core_legacy', 'synthetic-disabled', 20);
+  INSERT INTO posts (id, user_id, created_at, md5, ip_addr)
+    VALUES (1702, 1701, now(), 'synthetic-fixture', '192.0.2.2');
+  INSERT INTO post_votes (id, user_id, post_id, score, updated_at)
+    VALUES (1703, 1701, 1702, 3, now());
+"
+"$podman" run --rm --pull=never --network=none --read-only --cap-drop=all \
+  --security-opt=no-new-privileges --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
+  --tmpfs /app/tmp:rw,nosuid,nodev,noexec,size=96m,mode=1777 \
+  --tmpfs /tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777 \
+  -v "$scratch/socket:/socket:ro,z" -e PGHOST=/socket \
+  -e DATABASE_URL=postgresql:///core_acceptance?user=coretest -e SECRET_KEY_BASE_DUMMY=1 \
+  --entrypoint sh "$core_image" -ec '
+    test "$(id -u)" -eq 1000
+    grep -q "^CapEff:[[:space:]]*0000000000000000$" /proc/self/status
+    grep -q "^NoNewPrivs:[[:space:]]*1$" /proc/self/status
+    ! touch /app/core-write-probe 2>/dev/null
+    bundle check
+    bundle exec rails db:migrate
+    bundle exec rails runner test/core/acceptance.rb
+  '
+
+legacy_rows() {
+  db psql -XAt -v ON_ERROR_STOP=1 -h /socket -U coretest -d "$1" -c "
+    SELECT u.id, p.id, v.id, v.score FROM users u JOIN posts p ON p.user_id = u.id
+      JOIN post_votes v ON v.user_id = u.id AND v.post_id = p.id WHERE u.id = 1701;
+  "
+}
+test "$(legacy_rows core_acceptance)" = "1701|1702|1703|3"
+db pg_dump -h /socket -U coretest -Fc core_acceptance > "$scratch/core.dump"
+db createdb -h /socket -U coretest core_restored
+"$podman" exec -i "$pg" pg_restore -h /socket -U coretest -d core_restored --exit-on-error < "$scratch/core.dump"
+test "$(legacy_rows core_restored)" = "1701|1702|1703|3"
+test "$(db psql -XAt -h /socket -U coretest -d core_restored -c "SELECT count(*) FROM schema_migrations WHERE version LIKE '2026122200000%'")" = "2"
+echo "Legacy user, post and favorite vote survived migration and dump/restore."

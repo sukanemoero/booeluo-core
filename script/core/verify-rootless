@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+if [ "$(id -u)" -eq 0 ] || [ "$(podman info --format '{{.Host.Security.Rootless}}')" != true ]; then
+  echo "Core requires rootless Podman" >&2
+  exit 1
+fi
+exec podman "$@"

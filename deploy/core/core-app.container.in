@@ -1,0 +1,30 @@
+[Unit]
+Description=Booeluo Core Rails
+After=core-db.service
+
+[Container]
+Image=@CORE_IMAGE_DIGEST@
+ContainerName=booeluo-core-app
+User=1000:1000
+UserNS=keep-id:uid=1000,gid=1000
+Network=core-db.network
+Network=core-egress.network
+PublishPort=127.0.0.1:8443:8443
+EnvironmentFile=@CORE_NONSECRET_CONFIG@
+Volume=@CORE_TMPFS_MATERIAL@:/run/core:ro,Z
+Volume=@CORE_MEDIA@:/app/public/data:ro,Z
+ReadOnly=true
+Tmpfs=/tmp:rw,nosuid,nodev,noexec,size=256m,mode=1777
+Tmpfs=/app/tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777
+Tmpfs=/app/log:rw,nosuid,nodev,noexec,size=32m,mode=1777
+DropCapability=ALL
+NoNewPrivileges=true
+PodmanArgs=--ulimit core=0:0 --pids-limit=128 --memory=768m --cpus=2
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60
+
+[Install]
+WantedBy=default.target
