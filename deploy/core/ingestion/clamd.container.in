@@ -1,0 +1,24 @@
+[Unit]
+Description=Core offline ClamAV scanner (pre-provisioned fresh databases)
+
+[Container]
+Image=@CLAMAV_IMAGE_DIGEST@
+Pull=never
+Network=none
+User=1000:1000
+UserNS=keep-id:uid=1000,gid=1000
+Entrypoint=clamd
+Exec=--config-file=/run/config/clamd.conf
+Environment=TZ=UTC
+Volume=@CLAMD_CONFIG@:/run/config/clamd.conf:ro,Z
+Volume=@CLAMD_SIGNATURES@:/var/lib/clamav:ro,Z
+Volume=@CLAMD_SOCKET_DIR@:/run/clamd:rw,z
+Tmpfs=/tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777
+ReadOnly=true
+DropCapability=ALL
+NoNewPrivileges=true
+PodmanArgs=--ulimit core=0:0 --pids-limit=32 --memory=4g --memory-swap=4g --cpus=2
+
+[Service]
+Restart=on-failure
+RestartSec=10

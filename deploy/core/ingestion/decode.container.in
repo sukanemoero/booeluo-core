@@ -1,0 +1,20 @@
+[Unit]
+Description=Core isolated image decoder
+
+[Container]
+Image=@INGESTION_WORKER_DIGEST@
+Exec=decode
+Pull=never
+Network=none
+User=1000:1000
+UserNS=keep-id:uid=1000,gid=1000
+Volume=@DECODER_TMPFS_MATERIAL@:/run/identity:ro,Z
+Volume=@DECODER_SOCKET_DIR@:/run/worker:rw,z
+ReadOnly=true
+DropCapability=ALL
+NoNewPrivileges=true
+PodmanArgs=--ulimit core=0:0 --pids-limit=8 --memory=512m --memory-swap=512m --cpus=1
+
+[Service]
+Restart=on-failure
+RestartSec=5

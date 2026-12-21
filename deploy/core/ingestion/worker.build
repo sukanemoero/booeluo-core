@@ -1,0 +1,9 @@
+# Build from the project root with a reviewed, digest-pinned Debian stable base.
+ARG DEBIAN_IMAGE
+FROM ${DEBIAN_IMAGE}
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-pil libseccomp2 \
+    && rm -rf /var/lib/apt/lists/*
+ENV TZ=UTC
+COPY script/core/ingestion_worker.py script/core/ingestion_decode.py /worker/
+USER 1000:1000
+ENTRYPOINT ["python3", "-I", "-B", "/worker/ingestion_worker.py"]

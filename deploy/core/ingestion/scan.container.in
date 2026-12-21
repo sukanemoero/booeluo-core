@@ -1,0 +1,21 @@
+[Unit]
+Description=Core ClamAV INSTREAM adapter
+
+[Container]
+Image=@INGESTION_WORKER_DIGEST@
+Exec=scan
+Pull=never
+Network=none
+User=1000:1000
+UserNS=keep-id:uid=1000,gid=1000
+Volume=@SCANNER_TMPFS_MATERIAL@:/run/identity:ro,Z
+Volume=@SCANNER_SOCKET_DIR@:/run/worker:rw,z
+Volume=@CLAMD_SOCKET_DIR@:/run/clamd:ro,z
+ReadOnly=true
+DropCapability=ALL
+NoNewPrivileges=true
+PodmanArgs=--ulimit core=0:0 --pids-limit=8 --memory=128m --memory-swap=128m --cpus=1
+
+[Service]
+Restart=on-failure
+RestartSec=5
