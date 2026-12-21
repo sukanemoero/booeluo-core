@@ -24,7 +24,8 @@ distribution CI; this repository does not apply host policies.
 ## Production prerequisites
 
 Use reviewed Core-specific Quadlet templates under `deploy/core/`. Substitute
-digest-pinned image refs and operator-provisioned paths before installing them as
+digest-pinned image refs and operator-provisioned paths, and pre-pull those
+reviewed images before installing the templates as
 systemd user units. Run app and DB in separate containers/namespaces; the Core
 user owns the app/DB networks, and edge and decoder use separate lower-privilege
 accounts. Neither edge nor decoder shares the DB network. The untrusted decoder
@@ -79,7 +80,7 @@ changes originals remains unavailable and needs production compatibility tests.
 4. Migrate verified accounts in reviewed batches, exercise a non-privileged
    account, suspend/revoke a synthetic user, compare core counts and test native
    reads. The Rails app, PostgreSQL, Security and any future Backend/decoder can
-   restart independently. Use `/up` for process liveness,
+   restart independently. Use `/up` for process liveness after boot (cold Rails startup still requires PostgreSQL),
    `/core/v1/readiness` for registry DB reachability,
    and `/core/v1/capabilities` for installed features. OIDC probes neither
    grant authentication nor report real Security health.

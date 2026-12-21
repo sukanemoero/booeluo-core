@@ -48,6 +48,7 @@ db psql -Xq -v ON_ERROR_STOP=1 -h /socket -U coretest -d core_acceptance -c "
   --security-opt=no-new-privileges --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
   --tmpfs /app/tmp:rw,nosuid,nodev,noexec,size=96m,mode=1777 \
   --tmpfs /tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777 \
+  --tmpfs /run/core:rw,nosuid,nodev,noexec,size=16m,mode=1777 \
   -v "$scratch/socket:/socket:ro,z" -e PGHOST=/socket \
   -e DATABASE_URL=postgresql:///core_acceptance?user=coretest -e SECRET_KEY_BASE_DUMMY=1 \
   --entrypoint sh "$core_image" -ec '
@@ -58,6 +59,7 @@ db psql -Xq -v ON_ERROR_STOP=1 -h /socket -U coretest -d core_acceptance -c "
     bundle check
     bundle exec rails db:migrate
     bundle exec rails runner test/core/acceptance.rb
+    sh test/core/puma_mtls.sh
   '
 
 legacy_rows() {

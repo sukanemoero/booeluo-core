@@ -28,6 +28,10 @@ methods must be separate from the online Rails database role. Approval,
 evidence retention, operator audit and new native-account provisioning protocol
 remain release gates.
 
+Operators can use the `core:account:stage`, `core:account:fail`,
+`core:account:link` and `core:account:suspend` Rails tasks after authorization.
+Run `core:session:prune` periodically from a reviewed maintenance runner.
+
 Core sessions last up to 2 hours with 15 minutes idle expiry; locally stored
 sessions are rechecked on every protected request. Logout revokes the current
 Core session; global Security logout/back-channel revocation is not wired.
@@ -39,7 +43,9 @@ online account/ACL operations until Security supplies a fresh-authentication and
 revocation contract. Core does not interpret MFA from arbitrary claims.
 
 Legacy password login/check, signup, email changes/activation, reset and API
-key HTTP actions are retired. Old session cookies and password/API parameters
+key HTTP actions are retired. State-changing native post and account endpoints covered here require POST;
+native post updates now require a member for PUT as well as POST.
+Old session cookies and password/API parameters
 do not sign in. Native metadata, attribution and authorization checks remain.
 The legacy password_hash and api_key columns are dormant and preserved for the
 approved migration/rollback process. Never expose them via exports or backups
@@ -81,7 +87,9 @@ depend on scanning. Native validation historically moved files and JPEG EXIF was
 changed before DB commit; that pipeline cannot receive a trusted scan result
 and be reused for production publication.
 
-Before enablement: bound the HTTP body before multipart parsing, then stage
+Puma currently caps Core HTTP request bodies at 1 MiB. Before enablement,
+reassess the ingress and Puma bounds together; enforce them before multipart
+parsing, then stage
 at most 32 MiB in private storage and hash the exact bytes. Allow JPEG, PNG,
 GIF and WebP only after actual format validation and bounded decoder limits on
 dimensions, pixels, frame count, runtime and memory. Use a scanner and a

@@ -4,6 +4,7 @@ After=core-db.service
 
 [Container]
 Image=@CORE_IMAGE_DIGEST@
+Pull=never
 ContainerName=booeluo-core-app
 User=1000:1000
 UserNS=keep-id:uid=1000,gid=1000
