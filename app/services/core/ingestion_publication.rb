@@ -7,6 +7,8 @@ module Core
     class Limited < StandardError; end
     Rejected = IngestionWorkers::Rejected
     Unavailable = IngestionGate::Unavailable
+    FAILURE_CODES = { Rejected => "rejected", Conflict => "conflict", Forbidden => "forbidden",
+      Limited => "limit", Unavailable => "unavailable" }.freeze
     RATINGS = { "safe" => "s", "questionable" => "q", "explicit" => "e", "s" => "s", "q" => "q", "e" => "e" }.freeze
 
     def initialize(user:, token:, ip:)
@@ -20,14 +22,20 @@ module Core
       raise Rejected unless file.is_a?(ActionDispatch::Http::UploadedFile) &&
         file.size.between?(1, IngestionWorkers::MAX_BYTES)
       file.rewind
-      bytes = file.read(IngestionWorkers::MAX_BYTES + 1)&.b
-      raise Rejected unless bytes && bytes.bytesize == file.size &&
-        bytes.bytesize.between?(1, IngestionWorkers::MAX_BYTES)
+      bytes = +"".b
+      hasher = Digest::SHA256.new
+      while (chunk = file.read(64.kilobytes))
+        raise Rejected if bytes.bytesize + chunk.bytesize > IngestionWorkers::MAX_BYTES
+
+        hasher.update(chunk)
+        bytes << chunk
+      end
+      raise Rejected unless bytes.bytesize == file.size && bytes.present?
       raise Rejected if md5 && (!md5.is_a?(String) || md5.downcase != Digest::MD5.hexdigest(bytes))
       raise Rejected if key && (!key.is_a?(String) || !key.match?(/\A[a-zA-Z0-9._:-]{1,128}\z/))
       raise Rejected unless rating.is_a?(String) && RATINGS.key?(rating.downcase)
 
-      sha = Digest::SHA256.hexdigest(bytes)
+      sha = hasher.hexdigest
       attributes = { sha256: sha, byte_count: bytes.bytesize, file_ext: IngestionWorkers.format_of(bytes),
         tags: plain_tags(tags), rating: RATINGS.fetch(rating.downcase) }
       request_key = Digest::SHA256.hexdigest(key ? "key:#{key}" : "sha256:#{sha}")
@@ -39,14 +47,22 @@ module Core
       operation.reload
       result = IngestionWorkers.new.verify!(operation)
       publish!(operation, result)
-    rescue Rejected, Conflict, Forbidden, Limited
-      Ingestion.staged.where(id: operation.id).delete_all if operation
+    rescue Rejected, Conflict, Forbidden, Limited, Unavailable => error
+      Ingestion.staged.where(id: operation.id).delete_all if operation && !error.is_a?(Unavailable)
+      record_failure(FAILURE_CODES.fetch(error.class))
       raise
     rescue ActiveRecord::RecordNotFound
+      record_failure("unavailable")
       raise Unavailable
     end
 
     private
+
+    def record_failure(reason)
+      IngestionFailure.record!(@user_id, reason)
+    rescue ActiveRecord::ActiveRecordError
+      Rails.logger.warn("Core ingestion failure could not be recorded")
+    end
 
     def plain_tags(tags)
       raise Rejected unless tags.is_a?(String) && tags.valid_encoding? && tags.bytesize <= 2048

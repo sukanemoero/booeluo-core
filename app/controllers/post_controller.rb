@@ -3,7 +3,7 @@ class PostController < ApplicationController
   helper :avatar
 
   before_action :member_only, only: [ :create, :destroy, :delete, :flag, :revert_tags, :activate, :update_batch, :vote, :update ]
-  before_action :post_member_only, only: [:upload]
+  before_action :member_only, only: [:upload]
   before_action :janitor_only, only: [ :moderate, :undelete ]
   before_action :set_query_date, only: [ :popular_by_day, :popular_by_week, :popular_by_month ]
   after_action :save_tags_to_cookie, only: [:update]

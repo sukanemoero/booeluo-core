@@ -23,7 +23,13 @@ def sandbox():
     Image.init()
     # Resolve plug-ins, codecs and the hashing backend before disabling opens.
     hashlib.sha256(b"").hexdigest()
-    Image.new("RGB", (1, 1)).save(io.BytesIO(), "JPEG")
+    # Exercise only generated pixels before installing seccomp so Debian's
+    # Pillow build resolves lazy GIF/PNG/WebP dependencies without filesystem
+    # access during untrusted decoding.
+    for format_name in ("JPEG", "PNG", "GIF", "WEBP"):
+        sample = io.BytesIO()
+        Image.new("RGB", (2, 2)).save(sample, format_name)
+        decode(sample.getvalue())
     lib = ctypes.CDLL("libseccomp.so.2")
     lib.seccomp_init.restype = ctypes.c_void_p
     ctx = ctypes.c_void_p(lib.seccomp_init(0x80000000))  # SCMP_ACT_KILL_PROCESS

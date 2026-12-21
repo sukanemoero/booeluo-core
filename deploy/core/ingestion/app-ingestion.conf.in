@@ -1,0 +1,4 @@
+[Container]
+Environment=CORE_DIRECT_INGESTION=1
+Volume=@SCANNER_SOCKET_DIR@:/run/core/scan:ro,z
+Volume=@DECODER_SOCKET_DIR@:/run/core/decode:ro,z

@@ -1,0 +1,93 @@
+#!/bin/sh
+# Call only with a disposable acceptance DB socket and current official ClamAV definitions.
+set -eu
+test "$#" -eq 5 || { echo "Usage: $0 CORE_IMAGE WORKER_IMAGE CLAMD_IMAGE SIGNATURE_DIR FIXTURE_DB_SOCKET" >&2; exit 2; }
+core=$1 worker=$2 clamd=$3 signatures=$4 database=$5
+test "$(stat -f -c %T "${TMPDIR:-/tmp}")" = tmpfs || { echo "TLS fixture scratch must be on tmpfs" >&2; exit 1; }
+podman="$(dirname "$0")/verify-rootless"
+umask 077
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/core-workers.XXXXXXXX")
+id="${scratch##*.}"
+cleanup() {
+  for role in scan decode clamd; do
+    "$podman" stop --time 3 "core-worker-$role-$id" >/dev/null 2>&1 || :
+  done
+  rm -f "$scratch/ca.pem" "$scratch/ca.key" "$scratch/ca.srl" \
+    "$scratch/request" "$scratch/ext" "$scratch/scan.sockdir/worker.sock" \
+    "$scratch/decode.sockdir/worker.sock" "$scratch/clamd/clamd.sock"
+  for role in scan decode; do
+    rm -f "$scratch/$role/cert" "$scratch/$role/key" "$scratch/$role/client_ca"
+    rmdir "$scratch/$role" "$scratch/$role.sockdir" 2>/dev/null || :
+  done
+  rm -f "$scratch/app/ingestion_cert" "$scratch/app/ingestion_key" "$scratch/app/ingestion_ca"
+  rmdir "$scratch/app/scan" "$scratch/app/decode" "$scratch/app" "$scratch/clamd" "$scratch" 2>/dev/null || :
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+mkdir -p "$scratch/app/scan" "$scratch/app/decode" "$scratch/scan" "$scratch/decode" \
+  "$scratch/scan.sockdir" "$scratch/decode.sockdir" "$scratch/clamd"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=core-fixture-ca \
+  -addext 'basicConstraints=critical,CA:TRUE' -keyout "$scratch/ca.key" -out "$scratch/ca.pem" 2>/dev/null
+issue() {
+  cn=$1 usage=$2 key=$3 cert=$4
+  openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$cn" \
+    -keyout "$key" -out "$scratch/request" 2>/dev/null
+  printf 'subjectAltName=DNS:%s\nextendedKeyUsage=%s\n' "$cn" "$usage" > "$scratch/ext"
+  openssl x509 -req -days 1 -in "$scratch/request" -CA "$scratch/ca.pem" -CAkey "$scratch/ca.key" \
+    -CAcreateserial -extfile "$scratch/ext" -out "$cert" 2>/dev/null
+}
+issue rails.core.internal clientAuth "$scratch/app/ingestion_key" "$scratch/app/ingestion_cert"
+cp "$scratch/ca.pem" "$scratch/app/ingestion_ca"
+for role in scan decode; do
+  issue "$role.core.internal" serverAuth "$scratch/$role/key" "$scratch/$role/cert"
+  cp "$scratch/ca.pem" "$scratch/$role/client_ca"
+done
+
+"$podman" run --detach --rm --pull=never --name "core-worker-clamd-$id" --network=none --read-only --image-volume=ignore \
+  --cap-drop=all --security-opt=no-new-privileges --userns=keep-id:uid=1000,gid=1000 --user=1000:1000 \
+  --memory=4g --memory-swap=4g --pids-limit=32 --cpus=2 --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777 \
+  -v "$signatures:/var/lib/clamav:ro,z" -v "$scratch/clamd:/run/clamd:rw,z" \
+  -v "$PWD/deploy/core/ingestion/clamd.conf:/run/config/clamd.conf:ro" -e TZ=UTC --entrypoint clamd "$clamd" \
+  --config-file=/run/config/clamd.conf
+
+start_worker() {
+  role=$1
+  shift
+  "$podman" run --detach --rm --pull=never --name "core-worker-$role-$id" --network=none --read-only \
+    --cap-drop=all --security-opt=no-new-privileges --userns=keep-id:uid=1000,gid=1000 --user=1000:1000 \
+    --memory=512m --memory-swap=512m --cpus=1 --pids-limit=8 \
+    -v "$scratch/$role:/run/identity:ro,Z" -v "$scratch/$role.sockdir:/run/worker:rw,z" \
+    "$@" "$worker" "$role"
+}
+start_worker scan -v "$scratch/clamd:/run/clamd:ro,z"
+start_worker decode
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  if [ -S "$scratch/scan.sockdir/worker.sock" ] && [ -S "$scratch/decode.sockdir/worker.sock" ] &&
+      [ -S "$scratch/clamd/clamd.sock" ]; then break; fi
+  if [ "$attempt" -eq 10 ]; then
+    for role in clamd scan decode; do "$podman" logs "core-worker-$role-$id" || :; done
+    exit 1
+  fi
+  sleep 1
+done
+
+"$podman" run --rm --pull=never --network=none --read-only --cap-drop=all --security-opt=no-new-privileges \
+  --userns=keep-id:uid=1000,gid=1000 --user=1000:1000 -v "$scratch/clamd:/run/clamd:ro,z" \
+  --entrypoint python3 "$worker" -B -c '
+import sys
+sys.path.insert(0, "/worker")
+from ingestion_worker import scan
+sample = br"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+assert scan(sample) is None, "ClamAV did not detect the harmless EICAR test string"
+print("ClamAV rejected the EICAR antivirus fixture with fresh official definitions.")
+'
+
+"$podman" run --rm --pull=never --network=none --read-only --cap-drop=all --security-opt=no-new-privileges \
+  --userns=keep-id:uid=1000,gid=1000 --user=1000:1000 --tmpfs /app/tmp:rw,nosuid,nodev,noexec,size=96m,mode=1777 \
+  --tmpfs /tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777 -v "$database:/socket:ro,z" \
+  -v "$scratch/app:/run/core:ro,Z" -v "$scratch/scan.sockdir:/run/core/scan:ro,z" \
+  -v "$scratch/decode.sockdir:/run/core/decode:ro,z" -e PGHOST=/socket \
+  -e DATABASE_URL=postgresql:///core_acceptance?user=coretest -e SECRET_KEY_BASE_DUMMY=1 -e CORE_DIRECT_INGESTION=1 \
+  --entrypoint bundle "$core" exec rails runner test/core/ingestion_live.rb
