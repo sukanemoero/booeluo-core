@@ -59,9 +59,9 @@ roles, no superuser/CREATEROLE/CREATEDB for Rails, limit audit/history permissio
 and access to backups. The schema owner runs migrations once using an explicit
 maintenance job with its own certificates. Do not give the runtime role rights
 to disable triggers or modify immutable history. Validate every native SQL path
-under the final role before rollout. Keep originals volume read-only pending
-the reviewed publication contract; any native operation that physically
-changes originals remains unavailable and needs production compatibility tests.
+under the final role before rollout. Keep legacy original volumes read-only. Phase II stores new canonical originals
+and previews in PostgreSQL; include them in PostgreSQL capacity and restore plans.
+File-writing native compatibility paths remain gated.
 
 ## Upgrade, migration, restore
 
@@ -90,3 +90,55 @@ changes originals remains unavailable and needs production compatibility tests.
    can serve. Otherwise restore the paired snapshot in isolation and reconcile
    post-snapshot writes before switching. Do not drop Core identity/revision
    tables or silently reactivate old authentication.
+
+
+## Phase II workers and verification
+
+Direct uploads remain off by default. Build the worker separately with Rootless
+Podman, using the reviewed Debian Trixie manifest digest verified below:
+
+```sh
+script/core/verify-rootless build --pull=never \
+  --build-arg DEBIAN_IMAGE=docker.io/library/debian@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea \
+  -f deploy/core/ingestion/worker.build -t localhost/booeluo/core-ingestion:review .
+script/core/verify-quadlets
+```
+
+The Quadlet validator renders temporary app, DB and worker units plus the
+optional ingestion drop-in and checks generation via systemd-analyze --user.
+It does not install units. For deployment, render the three ingestion templates
+with pinned images and separate scanner/decoder and signature inputs. Keep
+all three without network reachability. Update and verify official ClamAV
+definitions in a separate updater, mount the accepted version read-only and
+reload or restart clamd. Fresh definitions are required even if the process is
+running. Rotate dedicated, short-lived worker and Rails transport identities
+through Security. The worker peer SANs are rails.core.internal,
+scan.core.internal and decode.core.internal. Expose only each required socket.
+Document file ownership, labels and effective cross-user traversal restrictions
+on the target host. Under the app identity tmpfs directory, create empty scan
+and decode directories before composing nested read-only socket mounts. Enable
+the rendered app-ingestion.conf drop-in only after app, socket and certificate
+verification. Never mount the container engine socket.
+
+The live worker acceptance is opt-in. Pass
+CORE_INGESTION_WORKER_IMAGE, CORE_CLAMD_IMAGE and CORE_CLAMD_SIGNATURES to
+script/core/acceptance and use a TMPDIR mounted as tmpfs for fixture keys.
+The acceptance verifies synthetic publication through real scanner/decoder
+workers, the harmless EICAR test string, recovery of a native original and
+preview on PostgreSQL restore, and accepts no production material. Use a
+current official signature directory. The manual GitHub Actions job validates
+the OpenAPI document semantically, parses generated units, runs the disposable
+Rails baseline and builds/tests the sandboxed decoder. It does not require live
+IdP, Backend or fresh ClamAV signatures.
+
+Run core:ingestion:prune and core:execution:prune on a protected maintenance
+schedule. Published originals are excluded from staging cleanup. Back up both
+PostgreSQL and legacy media; rollback an app without deleting new registry,
+account or ingestion tables. An older app build cannot serve the new
+database-backed originals, so either keep a compatible read path or use an
+isolated, reconciled restore for rollback.
+
+For the historical suite, use the same pinned Ruby/Node inputs with
+Containerfile --target historical-tests, then run
+script/core/historical-acceptance TEST_IMAGE POSTGRES_IMAGE. This is a separate
+release gate, and does not affect the passing Core acceptance result.

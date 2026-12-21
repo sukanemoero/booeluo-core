@@ -77,3 +77,121 @@ git diff --name-status 0cf5826dd191de2c1571ab6376a9d6c9e8a1c374...HEAD.
 | Ingestion | Unavailable pending an approved scanner/isolated decoder and immutable publication/reconciliation. Existing media and backup compatibility must be checked on a restored copy before rollout. |
 | Rootless production | Templates were not installed. Verify DB mTLS and no-egress topology, cross-user isolation, effective LSM/seccomp/resource controls, production peer identity, rotation, ingress and distribution. Confirm persistent key and encrypted backup policy. |
 | Regression and availability | Full historical Rails suite, all legacy variants, real dependency outage/restart, media restore, native image mutations and performance were not accepted. Historical tests that inject legacy sessions or expect ungated upload/sign-up need migration to the Core boundary. |
+
+# Phase II release-readiness record
+
+**Status:** Core Phase II implementation and live synthetic acceptance are
+available on local dev. The release remains blocked by the historical Rails
+suite, deployment qualification and real ecosystem interoperability.
+
+- Starting dev (local and fetched origin): 8e9339e5fafb2837ec4a03e359f9b58c1308e01d
+- Final tested implementation (prior to this documentation record):
+  9d1856ba33b44f9dd1b900b80675651a09e538ad
+- Commits: fda66147 (audit), 62e8860f (Rails UI), afd4dbd4 (deployment checks),
+  bc8fb95d (accounts/OIDC), f17da7ad (registry), 0684e199 (ingestion), ac0cf450
+  (live ingestion), 517090bc (delegation/BYOP), 9327091d (regression harness),
+  and 9d1856ba (outage and resource measurements).
+- No push, merge, production migration, or changes to other repositories.
+  The existing test preview was not upgraded. The pre-existing .serena
+  directory was not included. The MCP code graph was not indexed for this
+  repository; local source and executable checks were used instead.
+  R3 documents 20–22 were available in the supplied bundle. Documents 00–19
+  were unavailable locally.
+
+## Implementation and compatibility
+
+- The Rails application and native PostgreSQL integer IDs remain. Migrations
+  20261222120001–20261222120006 add bounded media quarantine and immutable
+  publication, registry sealing and import mappings, account/identity audit
+  and OIDC flows, delegated-grant replay protection, relational profile
+  binding policy, and redacted ingest failure counts.
+- Native direct multipart publication is operator opt-in; it reads bounded
+  chunks, uses an isolated ClamAV broker and separately sandboxed decoder,
+  and commits the original, preview and native post binding transactionally
+  in PostgreSQL. Existing originals stay on the read-only legacy store.
+  Batch/URL/replacement/inline/avatar and remote similarity writes stay closed.
+- Registry contracts support resource filters, history, dependency and
+  snapshot responses, typed provider/capability policy, profile overrides,
+  and transfer with stable source-ID mapping. Transfers, grants and archive
+  use restricted operator tasks; they do not use an online administrative
+  shortcut. The delegated job contract is separate from browser/API tokens
+  and returns only validated configuration and provider credential references.
+  Neither Frontend nor ordinary registry callers can redeem those references.
+- OIDC consumes flows once, throttles JWKS rotation checks, and distinguishes
+  browser, ordinary API and execution audiences. Account operators preserve
+  native IDs, record evidence references, and support controlled new members,
+  identity unlinking/reactivation, suspension and group membership.
+- Native Rails management surfaces view/create/revise/activate, resource
+  history/ACL observations, account/group views, and ingestion status. New
+  account, group, grant and archive mutations are performed through restricted
+  operator procedures while Security online step-up is unavailable.
+- Deployment remains Rootless Podman with read-only app and worker roots.
+  ClamAV and decoder workers use distinct sockets, non-root runtime, bounded
+  resources and default OCI seccomp, with the decoder child installing a
+  syscall allowlist before reading untrusted bytes.
+- Exact changed files: git diff --name-status 8e9339e5fafb2837ec4a03e359f9b58c1308e01d...HEAD.
+  See the updated [API](openapi.yml), [integration contracts](contracts.md),
+  and [migration, deployment and rollback procedures](operations.md).
+
+## Actual local verification
+
+- git fetch origin; git ls-remote --exit-code origin refs/heads/dev;
+  git diff --check. Remote dev remained at the starting SHA.
+- Rootless script/core/verify-rootless build --target runtime and its
+  historical-tests target used the pinned workflow Ruby and Node manifests.
+  Final synthetic Core image ID: sha256:dd8882c084ada68018114a14e37717b42d98eb163dd88a9d13585f879dc8bd02.
+  Rootless worker build used Debian sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea;
+  worker image ID: sha256:1765a554a03981afa51abdf280fd058bbbb9ea3003902442f6d941b0c7a88319.
+- script/core/acceptance (with the three optional live-worker arguments via
+  environment) executed **28 Ruby tests, 343 assertions, 0 failures,
+  0 errors and 0 skips**, plus executable deployment and worker checks.
+  Including live ClamAV 1.5.5 with official daily definitions 28218:
+  harmless EICAR detection, authenticated native multipart valid PNG
+  publication, malformed input rejection, byte-identical retrieval,
+  scanner stop/restart, continued original readability, and backup/restore
+  SHA-256 verification of original and preview. Synthetic fixture tests also
+  cover tampering, idempotency and replay, stale worker verdicts, bounded
+  admission, session/authorization revocation, concurrent CAS and sealed
+  dependency writes.
+- PostgreSQL 18.7: existing native user, post and vote IDs retained through
+  migration and dump/restore. Certificate-only DB authentication, good client,
+  wrong/absent/untrusted clients, plaintext refusal and server CA rotation
+  passed locally. Direct Puma mTLS passed positive, wrong-CA, no-cert, wrong
+  server name and plaintext checks. Validated rendered Quadlets with
+  QUADLET_UNIT_DIRS and systemd-analyze --user --generators=true verify.
+  The user manager is running and cgroup v2/seccomp are available; SELinux and
+  AppArmor are not enabled on this host.
+- Redocly CLI 2.98.0 lint --extends spec passed. JavaScript and shell syntax
+  checks passed. The four Python sandbox/worker tests passed in the pinned
+  worker container. No GitHub Actions workflow was run.
+- script/core/historical-acceptance on the historical-tests build: **235
+  runs, 619 assertions, 0 assertion failures, 73 errors, 0 skips**. All
+  remaining errors reached the intentional legacy model-level ingestion
+  refusal from test helpers that create posts using the retired file path.
+  Fixture sessions now use real Core tokens and retired route tests verify
+  denial. The remaining native business fixtures must migrate without
+  re-enabling the unsafe publisher before claiming a green historical suite.
+- One local synthetic measurement: 34-revision authorized snapshots used
+  exactly 10 recursive graph statements for 10 warm requests and averaged
+  5.43 ms per request. One small native multipart publication took 0.325 s.
+  During live acceptance, post-scan memory samples were about 996 MB for
+  ClamAV and 8.5 MB per broker. These are diagnostic samples, not throughput,
+  peak memory, latency SLOs or production resource sizing.
+
+## Acceptance classification
+
+| Requirement | Classification | Evidence or release condition |
+|---|---|---|
+| A — source audit, boundary and migration plan | Implemented and verified | Fetched origin, reviewed source and R3 20–22, documented entry points and compatibility. |
+| B — direct canonical image ingest, recovery, failure tracking | Implemented and verified | Real native multipart and isolated ClamAV/decoder checks, atomic PostgreSQL publication, digests, malformed input, idempotency, recovery and paired backup guidance. |
+| B — legacy batch/URL/replacement/inline/avatar, externally attested Backend uploads | Intentionally deferred | Entry points fail closed. Legacy storage/derivative migration and an authenticated Backend attestation protocol need a separate release decision. No generic or unbounded streaming mode. |
+| C — bounded typed registry, binding overrides, revision integrity | Implemented and verified | Validated provider/capability fields, normalized graph, sealed revisions, concurrency checks, and independent credential references. |
+| C — arbitrary provider-specific parameters and conditional execution language | Not implemented | Core validates the declared typed policy; no general compatibility or arbitrary Backend conditions are claimed. |
+| D — versioned read and draft/activate, graph snapshots, operator transfers | Implemented and verified | Scoped snapshots, canonical identity, CAS, semantic OpenAPI validation, source-ID mapping and idempotent import fixtures. |
+| D — real Backend delegation and online transfer/archive management | Blocked by external dependency | Core-side one-time grant works with controlled signed fixtures; real Security-issued job claims, execution interoperability and step-up have not been tested. Archive/import are operator workflows. |
+| E — Core account/identity lifecycle, groups, grants, local revocation | Implemented and verified | Restricted operator and account audit tests, one-time OIDC flow and key rotation, no auto-link or fallback. |
+| E — external revocation, step-up, ownership evidence and recovery | Blocked by external dependency | Requires actual Security integration and reviewed operator/PKI policies. |
+| F — native Rails management | Implemented but not fully verified | Authenticated Rails form workflow and scoped resources, history, audit, group and ingestion views. High-risk mutations remain in the operator workflow; full browser and accessibility acceptance remain open. |
+| G — rootless builds, generated templates, TLS, backup/recovery | Implemented but not fully verified | Validated templates without installing them, local hardened containers, cert rotation, scanner restart and restore. Final Quadlet runtime, LSM, cross-user mounts, production network egress and encrypted restore still need target-host checks. |
+| H — broad acceptance and native regression | Implemented but not fully verified | Core and workers pass; historical tests were run but legacy fixture errors remain. Existing production media and native destructive paths have not been accepted. |
+| Performance and trusted CI | Implemented but not fully verified | Local measurements and pinned manual checks provided; no production load/capacity benchmarks or GitHub Actions outcome asserted. |
