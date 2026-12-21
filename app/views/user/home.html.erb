@@ -6,11 +6,9 @@
     <ul class="link-page">
       <li><%= link_to t('.login'), :action => :login %></li>
       <% if CONFIG["enable_signups"] %>
-        <li><%= link_to t('.signup'), :action => :signup %></li>
       <% else %>
         <li><%= t('.no_signup') %></li>
       <% end %>
-      <li><%= link_to t('.reset_password'), :action => :reset_password %></li>
     </ul>
   <% else %>
     <h2><%= t('.greet_user', :u => @current_user.name) %></h2>
@@ -23,7 +21,6 @@
         <li><%= link_to t('.my_mail'), :controller => :dmail, :action => :inbox %></li>
         <li><%= link_to t('.my_favorites'), :controller => :post, :action => :index, :tags => "vote:3:#{@current_user.name} order:vote" %></li>
         <li><%= link_to t('.settings'), :action => :edit %></li>
-        <li><%= link_to t('.change_password'), :action => :change_password %></li>
       </ul>
     </div>
 

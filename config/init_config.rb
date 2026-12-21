@@ -267,6 +267,12 @@ CONFIG["available_locales"] = %w[de en es ja ru zh_CN zh_TW]
 # The timing is probably wrong but whatever, I'll fix this later(tm).
 suppress(LoadError) { require File.expand_path("../local_config", __FILE__) }
 
+if ENV["CORE_RUNTIME"] == "1"
+  CONFIG["server_host"] = ENV.fetch("CORE_PUBLIC_HOST")
+  CONFIG["secure"] = true
+  CONFIG["url_base"] = "https://#{CONFIG["server_host"]}"
+end
+
 # And here be default configurations based on whatever local configurations are.
 # Or something.
 

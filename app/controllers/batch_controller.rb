@@ -79,6 +79,7 @@ class BatchController < ApplicationController
   end
 
   def create
+    Core::IngestionGate.require_publication! if params[:url].present?
     filter = {}
     if @current_user.is_mod_or_higher? && params[:user_id] == "all"
     elsif @current_user.is_mod_or_higher? && params[:user_id]
@@ -102,6 +103,7 @@ class BatchController < ApplicationController
   end
 
   def enqueue
+    Core::IngestionGate.require_publication!
     # Ignore duplicate URLs across users, but duplicate URLs for the same user aren't allowed.
     # If that happens, just update the tags.
     params[:files].each do |url|

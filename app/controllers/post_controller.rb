@@ -2,8 +2,8 @@ class PostController < ApplicationController
   layout "default"
   helper :avatar
 
-  before_action :member_only, only: [ :create, :destroy, :delete, :flag, :revert_tags, :activate, :update_batch, :vote ]
-  before_action :post_member_only, only: [ :update, :upload, :flag ]
+  before_action :member_only, only: [ :create, :destroy, :delete, :flag, :revert_tags, :activate, :update_batch, :vote, :update ]
+  before_action :post_member_only, only: [:upload]
   before_action :janitor_only, only: [ :moderate, :undelete ]
   before_action :set_query_date, only: [ :popular_by_day, :popular_by_week, :popular_by_month ]
   after_action :save_tags_to_cookie, only: [ :update, :create ]
@@ -33,6 +33,7 @@ class PostController < ApplicationController
   end
 
   def create
+    Core::IngestionGate.require_publication!
     if @current_user.is_member_or_lower? && Post.where(user_id: @current_user.id).where("created_at > ?", 1.day.ago).count >= CONFIG["member_post_limit"]
       respond_to_error("Daily limit exceeded", { action: "error" }, status: 421)
       return
@@ -571,6 +572,7 @@ class PostController < ApplicationController
   end
 
   def similar
+    Core::IngestionGate.require_publication! if params[:file].present? || params[:url].present?
     @params = params
     unless params[:file].is_a?(ActionDispatch::Http::UploadedFile) then params.delete(:file) end
     if params[:url].blank? then params.delete(:url) end

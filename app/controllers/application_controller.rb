@@ -1,8 +1,12 @@
 # encoding: utf-8
 
 class ApplicationController < ActionController::Base
-  protect_from_forgery
+  protect_from_forgery with: :exception, prepend: true
   rescue_from ActiveRecord::StatementInvalid, with: :rescue_pg_invalid_query
+  rescue_from Core::IngestionGate::Unavailable do
+    response.headers["Cache-Control"] = "no-store"
+    head :service_unavailable
+  end
   before_action :filter_spam
   before_action :set_locale
 
@@ -32,37 +36,11 @@ class ApplicationController < ActionController::Base
     end
 
     def set_current_user
-      if Rails.env.test? && session[:user_id]
-        @current_user = User.find_by(id: session[:user_id])
-      end
+      @current_user = Core::Session.resolve(session[:core_token]) || AnonymousUser.instance
 
-      if !@current_user && params[:api_key] && params[:username]
-        @from_api = true
-        @current_user = User.authenticate_with_api_key(params[:username], params[:api_key])
-        return head(:forbidden) unless @current_user
-      end
-
-      if @current_user.nil? && session[:user_id]
-        @current_user = User.find_by_id(session[:user_id])
-      end
-
-      if @current_user.nil? && params[:login] && params[:password_hash]
-        @current_user = User.authenticate_hash(params[:login], params[:password_hash])
-      end
-
-      if @current_user.nil? && params[:user].is_a?(ActionController::Parameters)
-        @current_user = User.authenticate(params[:user][:name], params[:user][:password])
-      end
-
-      if @current_user
-        if @current_user.is_blocked? && @current_user.ban && @current_user.ban.expires_at < Time.now
-          @current_user.update_attribute(:level, CONFIG["starting_level"])
-          Ban.where(user_id: @current_user.id).destroy_all
-        end
-
-        session[:user_id] = @current_user.id
-      else
-        @current_user = AnonymousUser.instance
+      if !@current_user.is_anonymous? && @current_user.is_blocked? && @current_user.ban && @current_user.ban.expires_at < Time.now
+        @current_user.update_attribute(:level, CONFIG["starting_level"])
+        Ban.where(user_id: @current_user.id).destroy_all
       end
 
       # For convenient access in activerecord models

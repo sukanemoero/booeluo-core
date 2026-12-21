@@ -1,0 +1,256 @@
+openapi: 3.1.0
+info:
+  title: Booeluo Core registry
+  version: 1.0.0
+servers:
+  - url: /core/v1
+paths:
+  /capabilities:
+    get:
+      operationId: getCapabilities
+      responses:
+        '200':
+          description: Configured feature flags, distinct from dependency readiness
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version, authentication_configured, resource_registry, service_delegation, ingestion]
+                properties:
+                  version: { type: string, const: '1' }
+                  authentication_configured: { type: boolean }
+                  resource_registry: { type: boolean }
+                  service_delegation: { type: boolean }
+                  ingestion: { type: boolean }
+  /readiness:
+    get:
+      operationId: getReadiness
+      responses:
+        '200':
+          description: Registry database reachable and registry table present
+        '503': { $ref: '#/components/responses/Error' }
+  /resources:
+    get:
+      operationId: listResources
+      security: [{ BrowserSession: [] }, { AccessToken: [] }]
+      description: Requires view permission; bearer scope core.registry.read.
+      parameters:
+        - name: after
+          in: query
+          schema: { type: string, pattern: '^[0-9]{1,19}$' }
+      responses:
+        '200':
+          description: Up to 50 rows in ascending ID order
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next]
+                properties:
+                  items: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/Resource' } }
+                  next: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createResource
+      security: [{ BrowserSession: [], CSRF: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/RevisionInput'
+                - type: object
+                  required: [kind, name]
+                  properties:
+                    kind: { $ref: '#/components/schemas/Kind' }
+                    name: { type: string, minLength: 1, maxLength: 120 }
+              unevaluatedProperties: false
+      responses:
+        '201': { $ref: '#/components/responses/Draft' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /resources/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+    get:
+      operationId: getResource
+      description: Requires view permission; bearer scope core.registry.read.
+      security: [{ BrowserSession: [] }, { AccessToken: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Resource' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /resources/{id}/resolution:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+    get:
+      operationId: resolveActiveRevision
+      description: Requires use permission on the resource and all snapshot dependencies; bearer scope core.registry.use.
+      security: [{ BrowserSession: [] }, { AccessToken: [] }]
+      responses:
+        '200':
+          description: Immutable active revision reference without settings or credential references
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [resource_id, revision_id, kind]
+                properties:
+                  resource_id: { type: integer, minimum: 1 }
+                  revision_id: { type: integer, minimum: 1 }
+                  kind: { $ref: '#/components/schemas/Kind' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /resources/{id}/revisions:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+    post:
+      operationId: appendRevision
+      security: [{ BrowserSession: [], CSRF: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/RevisionInput'
+                - type: object
+                  required: [generation]
+                  properties:
+                    generation: { type: integer, minimum: 0 }
+              unevaluatedProperties: false
+      responses:
+        '201': { $ref: '#/components/responses/Draft' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /resources/{id}/activation:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+    post:
+      operationId: activateRevision
+      security: [{ BrowserSession: [], CSRF: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [generation, revision_id]
+              additionalProperties: false
+              properties:
+                generation: { type: integer, minimum: 0 }
+                revision_id: { type: integer, minimum: 1 }
+      responses:
+        '200': { $ref: '#/components/responses/Resource' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+components:
+  parameters:
+    ResourceId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
+  securitySchemes:
+    BrowserSession:
+      type: apiKey
+      in: cookie
+      name: __Host-core_dan_sitename
+      description: The suffix depends on the configured Core app name.
+    CSRF: { type: apiKey, in: header, name: X-CSRF-Token }
+    AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
+  responses:
+    Resource:
+      description: Resource metadata without settings
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Resource' }
+    Draft:
+      description: Resource metadata with a newly created immutable draft revision ID
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Resource'
+              - type: object
+                required: [draft_revision_id]
+                properties:
+                  draft_revision_id: { type: integer, minimum: 1 }
+    Error:
+      description: Core error; authorization denials can return 404 without disclosing existence
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: object
+                required: [code]
+                properties:
+                  code: { type: string }
+  schemas:
+    Kind:
+      type: string
+      enum: [connection, model, profile, strategy]
+    Resource:
+      type: object
+      required: [id, kind, name, generation, active_revision_id]
+      properties:
+        id: { type: integer, minimum: 1 }
+        kind: { $ref: '#/components/schemas/Kind' }
+        name: { type: string }
+        generation: { type: integer, minimum: 0 }
+        active_revision_id: { type: [integer, 'null'], minimum: 1 }
+    RevisionInput:
+      type: object
+      required: [settings]
+      properties:
+        settings:
+          oneOf:
+            - type: object
+              required: [protocol, endpoint, credential_ref]
+              additionalProperties: false
+              properties:
+                protocol: { const: https-json }
+                endpoint: { type: string, maxLength: 512 }
+                credential_ref: { type: string, pattern: '^security:[a-zA-Z0-9_-]{1,96}$' }
+            - type: object
+              required: [model_code]
+              additionalProperties: false
+              properties:
+                model_code: { type: string, minLength: 1, maxLength: 120 }
+            - type: object
+              additionalProperties: false
+            - type: object
+              required: [semantics_version, timeout_seconds]
+              additionalProperties: false
+              properties:
+                semantics_version: { const: 1 }
+                timeout_seconds: { type: integer, minimum: 1, maximum: 120 }
+        dependency_id:
+          description: Connection revision for models, profile revision for strategies
+          type: [integer, 'null']
+          minimum: 1
+        bindings:
+          description: Required for profiles only (1–16 entries). Other kinds require an empty or missing list.
+          type: array
+          maxItems: 16
+          items:
+            type: object
+            required: [model_revision_id, role, priority]
+            additionalProperties: false
+            properties:
+              model_revision_id: { type: integer, minimum: 1 }
+              role: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$' }
+              priority: { type: integer, minimum: 0, maximum: 1000 }

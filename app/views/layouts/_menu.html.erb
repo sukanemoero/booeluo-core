@@ -6,14 +6,11 @@
         <ul class="submenu">
           <% if @current_user.is_anonymous? %>
             <li><%= link_to t('.account.login'), { controller: '/user', :action => :login }, { :id => 'login-link', :class => 'login-button' } %></li>
-            <li><%= link_to t('.account.register'), controller: '/user', :action => :signup %></li>
-            <li><%= link_to t('.account.reset'), controller: '/user', :action => :reset_password %></li>
           <% else %>
             <li><%= link_to t('.account.profile'), controller: '/user', :action => :show, :id => @current_user.id %></li>
             <li><%= link_to t('.account.mail'), controller: '/dmail', :action => :inbox %></li>
             <li><%= link_to t('.account.favorites'), controller: '/post', :action => :index, :tags => "order:vote vote:3:#{@current_user.name}" %></li>
             <li><%= link_to t('.account.settings'), controller: '/user', :action => :edit %></li>
-            <li><%= link_to t('.account.change_password'), controller: '/user', :action => :change_password %></li>
             <li><%= link_to t('.account.logout'), logout_path, remote: true, method: :delete %></li>
           <% end %>
         </ul>

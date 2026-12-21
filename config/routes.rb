@@ -1,4 +1,18 @@
 Rails.application.routes.draw do
+  post "core/auth/start" => "core/auth#start", as: :core_login
+  get "core/auth/callback" => "core/auth#callback"
+  get "up" => "rails/health#show"
+  scope "core/v1", controller: "core/registry", defaults: { format: :json } do
+    get "capabilities", action: :capabilities
+    get "readiness", action: :readiness
+    get "resources", action: :index
+    post "resources", action: :create
+    get "resources/:id", action: :show, constraints: { id: /[1-9][0-9]{0,18}/ }
+    get "resources/:id/resolution", action: :resolve, constraints: { id: /[1-9][0-9]{0,18}/ }
+    post "resources/:id/revisions", action: :revise, constraints: { id: /[1-9][0-9]{0,18}/ }
+    post "resources/:id/activation", action: :activate, constraints: { id: /[1-9][0-9]{0,18}/ }
+  end
+
   # Admin
   get "admin" => "admin#index"
   get "admin/index" => "admin#index" # FIXME: remove this
@@ -94,7 +108,7 @@ Rails.application.routes.draw do
   match "inline" => "inline#index", :via => [ :post, :get ]
   match "inline/index" => "inline#index", :via => [ :post, :get ] # FIXME: remove this
   match "inline/add_image(/:id)" => "inline#add_image", :via => [ :post, :get ]
-  match "inline/create", via: [ :post, :get ]
+  post "inline/create"
   match "inline/crop(/:id)" => "inline#crop", :via => [ :post, :get ]
   match "inline/edit(/:id)" => "inline#edit", :via => [ :post, :get ]
   match "inline/copy(/:id)" => "inline#copy", :via => [ :post, :put ]
@@ -136,8 +150,8 @@ Rails.application.routes.draw do
   # Post
   get "post(.:format)" => "post#index"
   get "post/index(.:format)" => "post#index" # FIXME: remove this
-  match "post/acknowledge_new_deleted_posts", via: [ :post, :get ]
-  match "post/activate", via: [ :post, :get ]
+  post "post/acknowledge_new_deleted_posts"
+  post "post/activate"
   get "post/atom(.:format)" => "post#atom", :defaults => { format: :atom }
   get "post/browse"
   match "post/delete(/:id)" => "post#delete", :via => [ :post, :get ]
@@ -152,8 +166,8 @@ Rails.application.routes.draw do
   match "post/random(/:id)" => "post#random", :via => [ :post, :get ]
   get "post/show(/:id)(/*tag_title)" => "post#show", :constraints => { id: /\d+/ }, :format => false
   match "post/similar(/:id)" => "post#similar", :via => [ :post, :get ]
-  match "post/undelete(/:id)" => "post#undelete", :via => [ :post, :get ]
-  match "post/update_batch", via: [ :post, :get ]
+  post "post/undelete(/:id)" => "post#undelete"
+  post "post/update_batch"
   match "post/upload", via: [ :post, :get ]
   match "post/upload_problem", via: [ :post, :get ]
   match "post/view(/:id)" => "post#view", :via => [ :post, :get ]
@@ -240,7 +254,7 @@ Rails.application.routes.draw do
   match "user/show(/:id)" => "user#show", :via => [ :post, :get ]
   match "user/show_blocked_users", via: [ :post, :get ]
   match "user/signup", via: [ :post, :get ]
-  match "user/unblock", via: [ :post, :get ]
+  post "user/unblock"
   match "user/authenticate", via: [ :post, :put ]
   match "user/modify_blacklist", via: [ :post, :put ]
   match "user/update", via: [ :post, :put, :patch ]

@@ -43,7 +43,7 @@
     <li><%= link_to t('.delete'), :action => "delete", :id => @post.id %></li>
     <% end %>
     <% if @post.is_deleted? && @current_user.is_janitor_or_higher?%>
-      <li><%= link_to t('.undelete'), :action => "undelete", :id => @post.id %></li>
+      <li><%= link_to t('.undelete'), { action: "undelete", id: @post.id }, method: :post %></li>
     <% end %>
     <% unless @post.is_flagged? || @post.is_deleted? %>
       <li><%= link_to_function t('.flag'), "Post.flag(#{@post.id}, function() { window.location.reload(); })", :level => :member %></li>

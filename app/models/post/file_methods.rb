@@ -3,6 +3,8 @@
 # to be called in a specific order, they've been bundled into one module.
 module Post::FileMethods
   def self.included(m)
+    m.before_validation(on: :create, prepend: true) { Core::IngestionGate.require_publication! }
+    m.before_create(prepend: true) { Core::IngestionGate.require_publication! }
     m.before_validation :download_source, on: :create
     m.before_validation :ensure_tempfile_exists, on: :create
     m.before_validation :determine_content_type, on: :create
@@ -254,6 +256,7 @@ module Post::FileMethods
 
   # Assigns a CGI file to the post. This writes the file to disk and generates a unique file name.
   def file=(f)
+    Core::IngestionGate.require_publication! unless f.nil?
     return if f.nil? || f.size == 0
 
     if f.path

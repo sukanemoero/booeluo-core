@@ -1,21 +1,17 @@
 class UserController < ApplicationController
+  prepend_before_action :retired_credential_route, only: %i[
+    authenticate check create signup activate_user change_email change_password
+    resend_confirmation reset_password
+  ]
+
   layout "default"
-  before_action :blocked_only, only: [ :authenticate, :update, :edit, :modify_blacklist ]
+  before_action :blocked_only, only: [ :update, :edit, :modify_blacklist ]
   before_action :janitor_only, only: [ :invites ]
   before_action :mod_only, only: [ :block, :unblock, :show_blocked_users ]
   before_action :post_member_only, only: [ :set_avatar ]
-  before_action :no_anonymous, only: [ :change_password, :change_email, :show ]
+  before_action :no_anonymous, only: :show
   helper :post, :tag_subscription
   helper :avatar
-
-  protected
-
-  def save_cookies(user)
-    @current_user = user
-    session[:user_id] = user.id
-  end
-
-  public
 
   def autocomplete_name
     keyword = params[:term].to_s
@@ -42,17 +38,6 @@ class UserController < ApplicationController
       flash[:notice] = "Failed removing avatar"
     end
     redirect_to action: :show, id: params[:id]
-  end
-
-  def change_password
-    @title = "Change Password"
-    respond_to { |format| format.html { render layout: "settings" } }
-  end
-
-  def change_email
-    @title = "Change Email"
-    @current_user.current_email = @current_user.email
-    respond_to { |format| format.html { render layout: "settings" } }
   end
 
   def show
@@ -105,82 +90,31 @@ class UserController < ApplicationController
     respond_to_list("users")
   end
 
-  def authenticate
-    save_cookies(@current_user)
-
-    if params[:url].is_a?(String) && params[:url][0] == "/"
-      path = params[:url]
-    end
-
-    path ||= { action: "home" }
-
-    respond_to_success("You are now logged in", path)
+  # TODO: merge with .authenticate
+  def retired_credential_route
+    head :gone
   end
 
-  # TODO: merge with .authenticate
-  def check
-    user = User.find_by_name(params[:username])
-    ret = { exists: false }
-    ret[:name] = params[:username]
-
-    unless user
-      respond_to_success("User does not exist", {}, api: { response: "unknown-user" }.merge(ret))
-      return
-    end
-
-    # Return some basic information about the user even if the password isn't given, for
-    # UI cosmetics.
-    ret[:exists] = true
-    ret[:id] = user.id
-    ret[:name] = user.name
-    ret[:no_email] = user.email.blank?
-
-    user = User.authenticate(params[:username], params[:password] || "")
-    unless user
-      respond_to_success("Wrong password", {}, api: { response: "wrong-password" }.merge(ret))
-      return
-    end
-
-    save_cookies(user)
-    ret[:pass_hash] = user.password_hash
-    ret[:user_info] = user.user_info_cookie
-    respond_to_success("Successful", {}, api: { response: "success" }.merge(ret))
+  %i[authenticate check create signup activate_user change_email change_password
+    resend_confirmation reset_password].each do |action|
+    alias_method action, :retired_credential_route
   end
 
   def login
     respond_to { |format| format.html }
   end
 
-  def create
-    user = User.create(user_params_for_create)
-
-    if user.errors.empty?
-      save_cookies(user)
-
-      ret = { exists: false }
-      ret[:name] = user.name
-      ret[:id] = user.id
-      ret[:pass_hash] = user.password_hash
-      ret[:user_info] = user.user_info_cookie
-
-      respond_to_success("New account created", { action: "home" }, api: { response: "success" }.merge(ret))
-    else
-      error = user.errors.full_messages.join(", ")
-      respond_to_success("Error: " + error, { action: "signup" }, api: { response: "error", errors: user.errors.full_messages })
-    end
-  end
-
-  def signup
-    @user = User.new
-  end
-
   def logout
+    Core::Session.for_token(session[:core_token]).delete_all
     reset_session
+    @current_user = AnonymousUser.instance
 
     flash[:notice] = "You are now logged out"
 
     respond_to do |format|
+      format.html { redirect_to root_path, status: :see_other }
       format.js
+      format.json { head :no_content }
     end
   end
 
@@ -193,11 +127,7 @@ class UserController < ApplicationController
     if @current_user.update(user_params_for_update)
       respond_to_success("Account settings saved", action: "edit")
     else
-      if params[:render] && params[:render][:view]
-        render get_view_name_for_edit(params[:render][:view])
-      else
-        respond_to_error(@current_user, action: "edit")
-      end
+      respond_to_error(@current_user, action: "edit")
     end
   end
 
@@ -225,45 +155,6 @@ class UserController < ApplicationController
   def edit
     @user = @current_user
     render layout: "settings"
-  end
-
-  def reset_password
-    if request.post?
-      @user = User.find_by_name(params[:user][:name])
-
-      if @user.nil?
-        respond_to_error("That account does not exist", { action: "reset_password" }, api: { result: "unknown-user" })
-        return
-      end
-
-      if @user.email.blank?
-        respond_to_error("You never supplied an email address, therefore you cannot have your password automatically reset",
-                         { action: "login" }, api: { result: "no-email" })
-        return
-      end
-
-      if @user.email != params[:user][:email]
-        respond_to_error("That is not the email address you supplied",
-                         { action: "login" }, api: { result: "wrong-email" })
-        return
-      end
-
-      begin
-        User.transaction do
-          # If the email is invalid, abort the password reset
-          new_password = @user.reset_password
-          UserMailer.new_password(@user, new_password).deliver_now
-          respond_to_success("Password reset. Check your email in a few minutes.",
-                             { action: "login" }, api: { result: "success" })
-        end
-      rescue Net::SMTPSyntaxError, Net::SMTPFatalError
-        respond_to_success("Your email address was invalid",
-                           { action: "login" }, api: { result: "invalid-email" })
-      end
-    else
-      @user = User.new
-      redirect_to root_path if params[:format] && params[:format] != "html"
-    end
   end
 
   def block
@@ -296,46 +187,8 @@ class UserController < ApplicationController
     @ip_bans = IpBans.all
   end
 
-  if CONFIG["enable_account_email_activation"]
-    def resend_confirmation
-      if request.post?
-        user = User.find_by_email(params[:email])
-
-        if user.nil?
-          flash[:notice] = "No account exists with that email"
-          redirect_to action: "home"
-          return
-        end
-
-        if user.is_blocked_or_higher?
-          flash[:notice] = "Your account is already activated"
-          redirect_to action: "home"
-          return
-        end
-
-        UserMailer.confirmation_email(user).deliver_now
-        flash[:notice] = "Confirmation email sent"
-        redirect_to action: "home"
-      end
-    end
-
-    def activate_user
-      flash[:notice] = "Invalid confirmation code"
-
-      users = User.where(level: CONFIG["user_levels"]["Unactivated"])
-      users.each do |user|
-        if User.confirmation_hash(user.name) == params["hash"]
-          user.update(level: CONFIG["starting_level"])
-          flash[:notice] = "Account has been activated"
-          break
-        end
-      end
-
-      redirect_to action: "home"
-    end
-  end
-
   def set_avatar
+    Core::IngestionGate.require_publication! if request.post?
     @user = @current_user
     if params[:user_id]
       @user = User.find(params[:user_id])
@@ -365,26 +218,11 @@ class UserController < ApplicationController
 
   private
 
-  def get_view_name_for_edit(param)
-    case param
-    when "change_email"
-      :change_email
-    when "change_password"
-      :change_password
-    else
-      :edit
-    end
-  end
-
   def ban_params
     params.require(:ban).permit(:reason, :duration)
   end
 
-  def user_params_for_create
-    params.require(:user).permit(:name, :email, :password, :password_confirmation, :blacklisted_tags, :always_resize_images, :receive_dmails, :show_samples, :use_browser, :show_advanced_editing, :pool_browse_mode)
-  end
-
   def user_params_for_update
-    params.require(:user).permit(:email, :current_password, :password, :password_confirmation, :blacklisted_tags, :always_resize_images, :receive_dmails, :show_samples, :use_browser, :show_advanced_editing, :pool_browse_mode)
+    params.require(:user).permit(:blacklisted_tags, :always_resize_images, :receive_dmails, :show_samples, :use_browser, :show_advanced_editing, :pool_browse_mode)
   end
 end
