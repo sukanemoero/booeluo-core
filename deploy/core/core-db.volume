@@ -1,2 +1,6 @@
+[Quadlet]
+DefaultDependencies=false
+
 [Volume]
-VolumeName=booeluo-core-postgres
+GlobalArgs=--remote=false
+VolumeName=@INSTANCE@-postgres

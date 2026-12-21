@@ -16,13 +16,31 @@ case "$DATABASE_URL" in
 esac
 # libpq must verify the server name and trust chain, even when libpq defaults change.
 bundle exec ruby -r uri -e '
-  config = URI.parse(ENV.fetch("DATABASE_URL"))
-  options = URI.decode_www_form(config.query.to_s)
+  begin
+    config = URI.parse(ENV.fetch("DATABASE_URL"))
+    options = URI.decode_www_form(config.query.to_s)
+  rescue URI::Error, ArgumentError
+    abort "Invalid PostgreSQL runtime URL"
+  end
   modes = options.select { |key, _| key == "sslmode" }.map(&:last)
   certs = options.select { |key, _| key == "sslrootcert" }.map(&:last)
   abort "Database URL must require verified TLS" unless config.host &&
     modes == ["verify-full"] && certs.one? && certs.first.start_with?("/run/core/") &&
     File.readable?(certs.first)
-'
+  if ARGV.first == "--validate" || ENV["CORE_RUNTIME_STRICT"] == "1"
+    files = %w[sslcert sslkey].map { |option| options.select { |key, _| key == option }.map(&:last) }
+    abort "Expected core-db with a dedicated database client certificate and key" unless
+      config.host == "core-db" && config.user == "core_runtime" && !config.password &&
+      (config.port.nil? || config.port == 5432) && config.path.match?(%r{\A/[a-zA-Z0-9_-]+\z}) &&
+      files.all? { |paths| paths.one? && paths.first.match?(%r{\A/run/core/[a-zA-Z0-9_.-]+\z}) &&
+        File.file?(paths.first) && File.readable?(paths.first) } &&
+      certs.first.match?(%r{\A/run/core/[a-zA-Z0-9_.-]+\z}) &&
+      options.all? { |key, _| %w[sslmode sslcert sslkey sslrootcert connect_timeout].include?(key) }
+    key_mode = File.stat(files.last.first).mode & 0777
+    abort "Restrict permissions on the PostgreSQL client key to 0400 or 0600" unless [0400, 0600].include?(key_mode)
+    abort "Core session key is too short" if ENV.fetch("SECRET_KEY_BASE").bytesize < 64
+  end
+' -- "$@"
+[ "${1:-}" != --validate ] || exit 0
 export CORE_RUNTIME=1
 exec "$@"

@@ -32,23 +32,20 @@ and requires neither a public IP nor a directly exposed public port.
 
 ## Getting Started
 
-From the repository root, set `RUBY_IMAGE`, `NODE_IMAGE`, and `POSTGRES_IMAGE`
-to the pinned image references in the [acceptance workflow](.github/workflows/tests.yml).
+Use a non-root account with Podman, Quadlet, and a running systemd user
+manager. Set `RUBY_IMAGE`, `NODE_IMAGE`, and `POSTGRES_IMAGE` to the reviewed
+digest references in the [acceptance workflow](.github/workflows/tests.yml).
+Pre-pull those images with `script/core/verify-rootless pull IMAGE`.
 
 ```sh
-for image in "$RUBY_IMAGE" "$NODE_IMAGE" "$POSTGRES_IMAGE"; do
-  script/core/verify-rootless pull "$image" || exit 1
-done
-
-script/core/verify-rootless build --pull=never --target runtime \
-  --build-arg "RUBY_IMAGE=$RUBY_IMAGE" --build-arg "NODE_IMAGE=$NODE_IMAGE" \
-  -t localhost/booeluo/core:review .
-
-script/core/acceptance localhost/booeluo/core:review "$POSTGRES_IMAGE"
+make build
+make test
 ```
 
-The acceptance run uses a disposable database. For deployment, follow the
-[operations guide](docs/core/operations.md).
+`make test` uses a disposable database. To deploy an independent instance,
+[provision its configuration, TLS material, and storage](docs/core/operations.md#configuration-and-trust),
+then run `make up`. Use `make status` and `make logs` to check it,
+`make restart` to reload a deployment, and `make down` to stop it.
 
 ## Documentation
 

@@ -11,3 +11,11 @@ config/master.key
 config/local_config.rb
 config/database.yml
 .env*
+**/*.key
+**/*.pem
+**/*.crt
+**/core.env
+**/core_session_key
+**/core_database_url
+**/core_tls_key
+**/ingestion_key

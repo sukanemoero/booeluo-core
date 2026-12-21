@@ -1,2 +1,4 @@
+# Optional platform network template; Core does not provision platform egress.
 [Network]
 NetworkName=booeluo-core-egress
+Internal=true

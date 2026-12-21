@@ -1,4 +1,9 @@
+[Quadlet]
+DefaultDependencies=false
+
 [Network]
-NetworkName=booeluo-core-db
+GlobalArgs=--remote=false
+NetworkName=@INSTANCE@-db
 Internal=true
 DisableDNS=false
+Label=io.booeluo.core.instance=@INSTANCE@

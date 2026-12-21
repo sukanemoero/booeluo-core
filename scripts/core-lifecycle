@@ -1,0 +1,400 @@
+#!/bin/sh
+set -eu
+umask 077
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+. ./scripts/core-quadlets
+podman=./script/core/verify-rootless
+
+fail() { printf '%s\n' "$*" >&2; exit 2; }
+
+command=${1:-}
+case "$command" in
+  build|up|down|restart|status|logs|test) ;;
+  *) fail "Usage: $0 {build|up|down|restart|status|logs|test}" ;;
+esac
+
+local_image() {
+  [ -n "$1" ] && "$podman" image exists "$1" ||
+    fail "Missing local image for $2; build it or pre-pull the reviewed reference."
+}
+
+if [ "$command" = build ]; then
+  local_image "${RUBY_IMAGE:-}" RUBY_IMAGE
+  local_image "${NODE_IMAGE:-}" NODE_IMAGE
+  [ -z "${DEBIAN_IMAGE:-}" ] || local_image "$DEBIAN_IMAGE" DEBIAN_IMAGE
+  "$podman" build --pull=never --target runtime \
+    --build-arg "RUBY_IMAGE=$RUBY_IMAGE" --build-arg "NODE_IMAGE=$NODE_IMAGE" \
+    -t "${CORE_IMAGE:-localhost/booeluo/core:local}" .
+  if [ -n "${DEBIAN_IMAGE:-}" ]; then
+    "$podman" build --pull=never -f deploy/core/ingestion/worker.build \
+      --build-arg "DEBIAN_IMAGE=$DEBIAN_IMAGE" \
+      -t "${CORE_INGESTION_WORKER_IMAGE:-localhost/booeluo/core-ingestion:local}" .
+  fi
+  exit 0
+fi
+
+if [ "$command" = test ]; then
+  local_image "${CORE_IMAGE:-localhost/booeluo/core:local}" CORE_IMAGE
+  local_image "${POSTGRES_IMAGE:-}" POSTGRES_IMAGE
+  exec ./script/core/acceptance "${CORE_IMAGE:-localhost/booeluo/core:local}" "$POSTGRES_IMAGE"
+fi
+
+instance=${CORE_INSTANCE:-booeluo-core}
+case "$instance" in
+  *[!a-z0-9-]*) fail "Invalid Core instance name." ;;
+  booeluo-core|booeluo-core-[a-z0-9]*) ;;
+  *) fail "CORE_INSTANCE must be booeluo-core or booeluo-core-<suffix>." ;;
+esac
+[ "${#instance}" -le 48 ] || fail "CORE_INSTANCE is too long."
+
+: "${XDG_RUNTIME_DIR:?A systemd user session with XDG_RUNTIME_DIR is required}"
+config_home=${XDG_CONFIG_HOME:-$HOME/.config}
+unit_root=$config_home/containers/systemd
+state=$config_home/containers/core-lifecycle
+destination=$unit_root/$instance
+data=${CORE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/$instance}
+runtime=${CORE_RUNTIME_DIR:-$XDG_RUNTIME_DIR/$instance}
+config=${CORE_CONFIG:-$config_home/$instance/core.env}
+port=${CORE_PORT:-8443}
+platform=${CORE_PLATFORM_NETWORK:-}
+ingestion=${CORE_INGESTION:-0}
+probe=${CORE_PROBE_DIR:-$runtime/probe}
+wait_seconds=${CORE_READY_TIMEOUT:-90}
+storage=${CORE_DB_STORAGE:-$data/postgres}
+stage=
+pending=
+
+path() {
+  case "$1" in
+    /*) ;;
+    *) fail "$2 must be an absolute path." ;;
+  esac
+  case "$1" in
+    *[!a-zA-Z0-9_./-]*) fail "$2 contains unsupported characters." ;;
+  esac
+}
+
+systemctl --user show-environment >/dev/null 2>&1 ||
+  fail "A running systemd user manager is required."
+"$podman" version >/dev/null || fail "Rootless Podman is unavailable."
+
+# One lock for the user manager: it also serializes daemon-reload across instances.
+exec 9>"$XDG_RUNTIME_DIR/booeluo-core-lifecycle.lock"
+flock -n 9 || fail "A Core lifecycle operation is already in progress."
+
+managed() {
+  [ -L "$destination" ] && [ -f "$destination/.booeluo-core-lifecycle" ] &&
+    case "$(readlink "$destination")" in "$state/$instance."*) true ;; *) false ;; esac
+}
+
+owned_unit() {
+  unit=$instance-$1.service
+  source=$(systemctl --user show -p SourcePath --value "$unit") ||
+    fail "Cannot inspect $unit."
+  case "$source" in
+    '')
+      load_state=$(systemctl --user show -p LoadState --value "$unit")
+      [ "$load_state" = not-found ] || fail "Refusing to manage foreign unit $unit."
+      ;;
+    "$state/$instance."*/"$instance-$2")
+      [ -f "${source%/*}/.booeluo-core-lifecycle" ] ||
+        fail "Refusing to manage unmarked Quadlet $unit."
+      ;;
+    *) fail "Refusing to manage $unit from another deployment." ;;
+  esac
+}
+
+owned_units() {
+  for component in app db scan decode clamd; do
+    owned_unit "$component" "$component.container"
+  done
+  owned_unit db-network db.network
+  owned_unit db-volume db.volume
+}
+
+owned_containers() {
+  for component in app db scan decode clamd; do
+    name=$instance-$component
+    if "$podman" container exists "$name"; then
+      owner=$("$podman" inspect --type container --format '{{index .Config.Labels "io.booeluo.core.instance"}}' "$name")
+      [ "$owner" = "$instance" ] || fail "Refusing to replace foreign container $name."
+    else
+      [ "$?" -eq 1 ] || fail "Cannot inspect $name."
+    fi
+  done
+}
+
+nonempty() {
+  for file in "$@"; do
+    [ -f "$file" ] && [ -r "$file" ] && [ -s "$file" ] ||
+      fail "Missing, unreadable, or empty file: $file"
+  done
+}
+
+private_key() {
+  case "$(stat -Lc %a "$1")" in 400|600) ;; *) fail "Restrict permissions on $1 to 0400 or 0600." ;; esac
+}
+
+tls_material() {
+  nonempty "$1" "$2" "$3"
+  private_key "$2"
+  openssl x509 -in "$1" -checkend 0 -noout >/dev/null 2>&1 &&
+    cert_key=$(openssl x509 -in "$1" -pubkey -noout 2>/dev/null) &&
+    key=$(openssl pkey -in "$2" -passin pass: -pubout 2>/dev/null) &&
+    openssl x509 -in "$3" -noout 2>/dev/null &&
+    [ "$cert_key" = "$key" ] ||
+    fail "Invalid TLS material or mismatched key: $1"
+}
+
+# Parse the deliberately small non-secret environment file without sourcing it.
+load_config() {
+  path "$config" CORE_CONFIG
+  nonempty "$config"
+  host=$(awk -F= '
+    /^[[:space:]]*(#|$)/ { next }
+    !/^[A-Z_]+=[!-~]+$/ || /[\047"\\`$]/ { exit 1 }
+    $1 !~ /^(CORE_PUBLIC_HOST|CORE_DIRECT_INGESTION|CORE_OIDC_(ISSUER|AUTHORIZATION_URL|TOKEN_URL|JWKS_URL|CLIENT_ID|REDIRECT_URI|API_AUDIENCE|API_CLIENTS|EXECUTION_AUDIENCE|EXECUTION_CLIENTS))$/ { exit 1 }
+    seen[$1]++ { exit 1 }
+    $1 == "CORE_PUBLIC_HOST" && $2 ~ /^[a-zA-Z0-9][a-zA-Z0-9.-]*$/ && NF == 2 { print $2; found = 1 }
+    $1 ~ /^CORE_OIDC_(ISSUER|AUTHORIZATION_URL|TOKEN_URL|JWKS_URL|REDIRECT_URI)$/ && $0 !~ /^[A-Z_]+=https:\/\/[a-zA-Z0-9][a-zA-Z0-9.:-]*(\/[^?#@]*)?$/ { exit 1 }
+    $1 == "CORE_DIRECT_INGESTION" && $2 !~ /^[01]$/ { exit 1 }
+    END { if (!found) exit 1 }
+  ' "$config") || fail "Invalid non-secret Core environment file: $config"
+  case "$port" in ''|*[!0-9]*|0*|??????*) fail "Invalid CORE_PORT." ;; esac
+  [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || fail "CORE_PORT must be 1024–65535."
+  path "$probe" CORE_PROBE_DIR
+  nonempty "$probe/client.pem" "$probe/client-key.pem" "$probe/server-ca.pem"
+  private_key "$probe/client-key.pem"
+}
+
+preflight() {
+  load_config
+  for directory in "$unit_root" "$runtime" "$data"; do path "$directory" "Core directory"; done
+  case "$wait_seconds" in ''|*[!0-9]*|0*|????*) fail "Invalid CORE_READY_TIMEOUT." ;; esac
+  [ "$wait_seconds" -le 600 ] || fail "CORE_READY_TIMEOUT must be 1–600 seconds."
+  [ -d "$data/media" ] || fail "Provision the Core media directory: $data/media"
+  case "$storage" in
+    "$instance-db.volume")
+      "$podman" volume exists "$instance-postgres" ||
+        fail "Provision the configured PostgreSQL volume first: $instance-postgres"
+      db_mount="$instance-postgres"
+      ;;
+    *)
+      path "$storage" CORE_DB_STORAGE
+      storage=$(realpath -e "$storage") || fail "Missing PostgreSQL storage directory."
+      path "$storage" CORE_DB_STORAGE
+      for other in "$unit_root"/booeluo-core*/booeluo-core*-db.container; do
+        [ -f "$other" ] && [ "$other" != "$destination/$instance-db.container" ] || continue
+        if grep -Fxq -- "Volume=$storage:/var/lib/postgresql:z" "$other"; then
+          fail "PostgreSQL storage is already assigned to another installed instance."
+        fi
+      done
+      nonempty "$storage/18/docker/PG_VERSION"
+      [ "$(cat "$storage/18/docker/PG_VERSION")" = 18 ] ||
+        fail "Core requires an initialized PostgreSQL 18 cluster."
+      db_mount="$storage"
+      ;;
+  esac
+
+  for directory in "$runtime" "$probe"; do
+    [ -d "$directory" ] && [ "$(stat -f -c %T "$directory")" = tmpfs ] ||
+      fail "Runtime material must be in a tmpfs directory: $directory"
+  done
+  nonempty "$runtime/app/core_session_key" "$runtime/app/core_database_url"
+  private_key "$runtime/app/core_session_key"
+  private_key "$runtime/app/core_database_url"
+  tls_material "$runtime/app/core_tls_cert" "$runtime/app/core_tls_key" "$runtime/app/core_tls_ca"
+  tls_material "$runtime/db/db.pem" "$runtime/db/db-key.pem" "$runtime/db/client-ca.pem"
+  tls_material "$probe/client.pem" "$probe/client-key.pem" "$probe/server-ca.pem"
+  openssl verify -purpose sslserver -verify_hostname "$host" -CAfile "$probe/server-ca.pem" \
+    "$runtime/app/core_tls_cert" >/dev/null 2>&1 &&
+    openssl verify -purpose sslclient -CAfile "$runtime/app/core_tls_ca" \
+      "$probe/client.pem" >/dev/null 2>&1 ||
+    fail "Readiness probe and Puma trust material do not match."
+  if [ -z "$platform" ] && grep -q '^CORE_OIDC_ISSUER=' "$config"; then
+    echo "OIDC is configured without a platform network; Core has no route to Security." >&2
+  fi
+  if [ -n "$platform" ]; then
+    case "$platform" in *[!a-zA-Z0-9_.-]*|-*|host|none|bridge|podman|pasta|slirp4netns|*.network)
+      fail "CORE_PLATFORM_NETWORK must name a provisioned, policy-restricted network." ;;
+    esac
+    policy=$("$podman" network inspect --format '{{.Internal}}:{{index .Labels "io.booeluo.core.instance"}}' "$platform" 2>/dev/null) ||
+      fail "Missing CORE_PLATFORM_NETWORK: $platform"
+    [ "$policy" = "true:" ] ||
+      fail "CORE_PLATFORM_NETWORK must be an internal platform network separate from Core database networks."
+  fi
+  if "$podman" network exists "$instance-db"; then
+    [ "$("$podman" network inspect --format '{{.Internal}} {{index .Labels "io.booeluo.core.instance"}}' "$instance-db")" = "true $instance" ] ||
+      fail "Refusing to use foreign or non-private PostgreSQL network."
+  else
+    [ "$?" -eq 1 ] || fail "Cannot inspect the Core PostgreSQL network."
+  fi
+
+  case "$ingestion" in
+    0) ;;
+    1)
+      local_image "${CORE_INGESTION_WORKER_IMAGE:-}" CORE_INGESTION_WORKER_IMAGE
+      local_image "${CORE_CLAMD_IMAGE:-}" CORE_CLAMD_IMAGE
+      path "${CORE_CLAMD_SIGNATURES:-}" CORE_CLAMD_SIGNATURES
+      [ -d "$CORE_CLAMD_SIGNATURES" ] || fail "Missing ClamAV signatures directory."
+      for worker in scan decode clamd; do
+        [ -d "$runtime/sockets/$worker" ] || fail "Missing socket directory for $worker."
+      done
+      tls_material "$runtime/app/ingestion_cert" "$runtime/app/ingestion_key" "$runtime/app/ingestion_ca"
+      for worker in scan decode; do
+        tls_material "$runtime/$worker/cert" "$runtime/$worker/key" "$runtime/$worker/client_ca"
+      done
+      ;;
+    *) fail "CORE_INGESTION must be 0 or 1." ;;
+  esac
+  configured_ingestion=$(sed -n 's/^CORE_DIRECT_INGESTION=//p' "$config")
+  [ "${configured_ingestion:-0}" = "$ingestion" ] ||
+    fail "CORE_DIRECT_INGESTION in the environment file must match CORE_INGESTION."
+
+  CORE_IMAGE=${CORE_IMAGE:-localhost/booeluo/core:local}
+  local_image "$CORE_IMAGE" CORE_IMAGE
+  local_image "${POSTGRES_IMAGE:-}" POSTGRES_IMAGE
+  # Resolve local runtime images to immutable IDs before publishing units. Tags
+  # may be rebuilt by a concurrent build without changing an installed instance.
+  CORE_IMAGE=$("$podman" image inspect --format '{{.Id}}' "$CORE_IMAGE")
+  POSTGRES_IMAGE=$("$podman" image inspect --format '{{.Id}}' "$POSTGRES_IMAGE")
+  if [ "$ingestion" = 1 ]; then
+    CORE_INGESTION_WORKER_IMAGE=$("$podman" image inspect --format '{{.Id}}' "$CORE_INGESTION_WORKER_IMAGE")
+    CORE_CLAMD_IMAGE=$("$podman" image inspect --format '{{.Id}}' "$CORE_CLAMD_IMAGE")
+  fi
+
+  "$podman" run --rm --pull=never --network=none --image-volume=ignore --read-only \
+    --cap-drop=all --security-opt=no-new-privileges --userns=keep-id:uid=999,gid=999 \
+    --user 999:999 --volume "$db_mount:/pg:ro,z" --entrypoint sh "$POSTGRES_IMAGE" \
+    -ec '
+      case "$(postgres --version)" in "postgres (PostgreSQL) 18."*) ;; *) exit 1 ;; esac
+      test "$(cat /pg/18/docker/PG_VERSION)" = 18
+    ' >/dev/null || fail "Expected a PostgreSQL 18 image and data readable by its mapped user."
+
+  "$podman" run --rm --pull=never --network=none --image-volume=ignore --read-only \
+    --cap-drop=all --security-opt=no-new-privileges --userns=keep-id:uid=1000,gid=1000 \
+    --user 1000:1000 --env-file "$config" --volume "$runtime/app:/run/core:ro,z" \
+    "$CORE_IMAGE" --validate ||
+    fail "Core runtime material failed validation."
+}
+
+probe_url() {
+  curl --disable --silent --fail --noproxy '*' --proto '=https' --max-time "$2" \
+    --resolve "$host:$port:127.0.0.1" --cacert "$probe/server-ca.pem" \
+    --cert "$probe/client.pem" --key "$probe/client-key.pem" "https://$host:$port$1"
+}
+
+report() {
+  for component in app db scan decode clamd; do
+    [ -f "$destination/$instance-$component.container" ] || continue
+    printf '%s: %s\n' "$component" "$(systemctl --user is-active "$instance-$component.service" || :)"
+  done
+  if systemctl --user is-active --quiet "$instance-app.service" && probe_url /up 2 >/dev/null; then
+    echo "liveness: up"
+    printf 'capabilities: '
+    probe_url /core/v1/capabilities 2 || printf 'unavailable'
+    printf '\n'
+  else
+    echo "liveness: unavailable"
+  fi
+  if systemctl --user is-active --quiet "$instance-app.service" &&
+    systemctl --user is-active --quiet "$instance-db.service" &&
+    probe_url /core/v1/readiness 2 >/dev/null; then
+    echo "readiness: ready"
+  else
+    echo "readiness: not ready"
+    return 1
+  fi
+}
+
+stop_units() {
+  # Stop the app before its database; neither the network nor storage is removed.
+  for component in app scan decode clamd db; do
+    source=$(systemctl --user show -p SourcePath --value "$instance-$component.service")
+    [ -n "$source" ] || continue
+    systemctl --user stop "$instance-$component.service"
+  done
+}
+
+case "$command" in
+  down|logs|status)
+    if ! managed; then
+      [ ! -e "$destination" ] && [ ! -L "$destination" ] || fail "Unmanaged Quadlet destination."
+      [ "$command" != down ] || exit 0
+      echo "Core instance is not installed: $instance" >&2
+      exit 1
+    fi
+    owned_units
+    case "$command" in
+      down) stop_units ;;
+      status) load_config; report ;;
+      logs)
+        set -- "CONTAINER_NAME=$instance-app"
+        for component in app db scan decode clamd; do
+          [ -f "$destination/$instance-$component.container" ] || continue
+          name=$instance-$component
+          set -- "$@" + "_SYSTEMD_USER_UNIT=$name.service" + "SYSLOG_IDENTIFIER=$name"
+          [ "$component" = app ] || set -- "$@" + "CONTAINER_NAME=$name"
+        done
+        journalctl --user --no-pager -n 100 "$@"
+        ;;
+    esac
+    ;;
+  up|restart)
+    owned_units
+    owned_containers
+    if [ -e "$destination" ] || [ -L "$destination" ]; then
+      managed || fail "Unmanaged Quadlet destination."
+    fi
+    preflight
+    mkdir -p "$unit_root" "$state"
+    stage=$(mktemp -d "$state/$instance.XXXXXXXX")
+    cleanup() {
+      [ -z "$pending" ] || rm -f -- "$pending"
+      # An interruption after publication must not remove the live generation.
+      if [ -n "$stage" ] && [ "$(readlink "$destination" || :)" != "$stage" ]; then
+        rm -r -- "$stage"
+      fi
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    render_quadlets "$stage"
+    touch "$stage/.booeluo-core-lifecycle"
+    validate_quadlets "$stage" || fail "Quadlet validation failed."
+    if managed; then
+      if [ "$command" = restart ]; then
+        old_storage=$(sed -n 's|^Volume=\(.*\):/var/lib/postgresql:z$|\1|p' "$destination/$instance-db.container")
+        [ "$old_storage" = "$storage" ] ||
+          fail "Refusing to change PostgreSQL storage for an existing instance."
+        stop_units
+      elif ! diff -qr "$stage" "$destination" >/dev/null; then
+        fail "Quadlets changed; use make restart to apply the new configuration."
+      fi
+    fi
+    if ! managed || ! diff -qr "$stage" "$destination" >/dev/null; then
+      pending=$stage.link
+      ln -s "$stage" "$pending"
+      mv -Tf -- "$pending" "$destination"
+    fi
+    systemctl --user daemon-reload
+    owned_units
+    [ "$(systemctl --user show -p SourcePath --value "$instance-app.service")" = "$(readlink "$destination")/$instance-app.container" ] ||
+      fail "Systemd did not load the generated Core Quadlets."
+    systemctl --user start --no-block "$instance-db.service" "$instance-app.service"
+    deadline=$(( $(date +%s) + wait_seconds ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      if systemctl --user is-active --quiet "$instance-app.service" &&
+        systemctl --user is-active --quiet "$instance-db.service" &&
+        probe_url /core/v1/readiness 2 >/dev/null; then
+        report
+        exit "$?"
+      fi
+      sleep 1
+    done
+    report || :
+    echo "Core did not become ready within ${wait_seconds}s; see make logs." >&2
+    exit 1
+    ;;
+esac

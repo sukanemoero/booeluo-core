@@ -1,10 +1,20 @@
+[Quadlet]
+DefaultDependencies=false
+
 [Unit]
 Description=Core ClamAV INSTREAM adapter
 
+Wants=@INSTANCE@-clamd.service
+After=@INSTANCE@-clamd.service
+
 [Container]
+GlobalArgs=--remote=false
+ContainerName=@INSTANCE@-scan
 Image=@INGESTION_WORKER_DIGEST@
 Exec=scan
 Pull=never
+LogDriver=journald
+Label=io.booeluo.core.instance=@INSTANCE@
 Network=none
 User=1000:1000
 UserNS=keep-id:uid=1000,gid=1000

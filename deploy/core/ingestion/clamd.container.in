@@ -1,9 +1,16 @@
+[Quadlet]
+DefaultDependencies=false
+
 [Unit]
 Description=Core offline ClamAV scanner (pre-provisioned fresh databases)
 
 [Container]
+GlobalArgs=--remote=false
+ContainerName=@INSTANCE@-clamd
 Image=@CLAMAV_IMAGE_DIGEST@
 Pull=never
+LogDriver=journald
+Label=io.booeluo.core.instance=@INSTANCE@
 Network=none
 User=1000:1000
 UserNS=keep-id:uid=1000,gid=1000
@@ -17,7 +24,7 @@ Tmpfs=/tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777
 ReadOnly=true
 DropCapability=ALL
 NoNewPrivileges=true
-PodmanArgs=--ulimit core=0:0 --pids-limit=32 --memory=4g --memory-swap=4g --cpus=2
+PodmanArgs=--image-volume=ignore --ulimit core=0:0 --pids-limit=32 --memory=4g --memory-swap=4g --cpus=2
 
 [Service]
 Restart=on-failure

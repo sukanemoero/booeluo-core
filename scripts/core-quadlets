@@ -1,0 +1,61 @@
+#!/bin/sh
+# Shared renderer for lifecycle installation and CI generator validation.
+set -eu
+
+render() {
+  sed -e "s|@INSTANCE@|$instance|g" \
+    -e "s|@CORE_IMAGE_DIGEST@|$CORE_IMAGE|g" \
+    -e "s|@POSTGRES_IMAGE_DIGEST@|$POSTGRES_IMAGE|g" \
+    -e "s|@CORE_NONSECRET_CONFIG@|$config|g" \
+    -e "s|@CORE_TMPFS_MATERIAL@|$runtime/app|g" \
+    -e "s|@CORE_DB_TMPFS_MATERIAL@|$runtime/db|g" \
+    -e "s|@CORE_MEDIA@|$data/media|g" \
+    -e "s|@CORE_DB_STORAGE@|$storage|g" \
+    -e "s|@CORE_DB_CONFIG@|$destination/db-config|g" \
+    -e "s|@CORE_PORT@|$port|g" \
+    -e "s|@CORE_PLATFORM_NETWORK@|${platform:+Network=$platform}|g" \
+    -e "s|@INGESTION_WORKER_DIGEST@|${CORE_INGESTION_WORKER_IMAGE:-}|g" \
+    -e "s|@CLAMAV_IMAGE_DIGEST@|${CORE_CLAMD_IMAGE:-}|g" \
+    -e "s|@SCANNER_TMPFS_MATERIAL@|$runtime/scan|g" \
+    -e "s|@DECODER_TMPFS_MATERIAL@|$runtime/decode|g" \
+    -e "s|@SCANNER_SOCKET_DIR@|$runtime/sockets/scan|g" \
+    -e "s|@DECODER_SOCKET_DIR@|$runtime/sockets/decode|g" \
+    -e "s|@CLAMD_CONFIG@|$destination/db-config/clamd.conf|g" \
+    -e "s|@CLAMD_SIGNATURES@|${CORE_CLAMD_SIGNATURES:-}|g" \
+    -e "s|@CLAMD_SOCKET_DIR@|$runtime/sockets/clamd|g" "$1"
+}
+
+render_quadlets() {
+  output=$1
+  mkdir -p "$output/db-config"
+  cp deploy/core/postgresql.conf.example "$output/db-config/postgresql.conf"
+  cp deploy/core/pg_hba.conf.example "$output/db-config/pg_hba.conf"
+  render deploy/core/core-db.network > "$output/$instance-db.network"
+  if [ "$storage" = "$instance-db.volume" ]; then
+    render deploy/core/core-db.volume > "$output/$instance-db.volume"
+  fi
+  for unit in app db; do
+    render "deploy/core/core-$unit.container.in" > "$output/$instance-$unit.container"
+  done
+  if [ "$ingestion" = 1 ]; then
+    cp deploy/core/ingestion/clamd.conf "$output/db-config/"
+    for worker in clamd scan decode; do
+      render "deploy/core/ingestion/$worker.container.in" > "$output/$instance-$worker.container"
+    done
+    dropin="$output/$instance-app.container.d"
+    mkdir "$dropin"
+    {
+      printf '[Unit]\nWants=%s-scan.service %s-decode.service\n' "$instance" "$instance"
+      render deploy/core/ingestion/app-ingestion.conf.in
+    } > "$dropin/ingestion.conf"
+  fi
+}
+
+validate_quadlets() {
+  directory=$1
+  set -- "$instance-app.service" "$instance-db.service"
+  if [ "$ingestion" = 1 ]; then
+    set -- "$@" "$instance-clamd.service" "$instance-scan.service" "$instance-decode.service"
+  fi
+  QUADLET_UNIT_DIRS=$directory systemd-analyze --user --generators=true verify "$@"
+}

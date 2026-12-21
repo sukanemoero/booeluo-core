@@ -1,4 +1,4 @@
-# Build with script/core/verify-rootless on a dedicated builder.
+# Build with make build on a dedicated rootless Podman builder.
 # Supply reviewed image digests and rebuild on the dependency patch cadence.
 ARG NODE_IMAGE
 ARG RUBY_IMAGE
