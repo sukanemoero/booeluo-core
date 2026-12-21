@@ -16,16 +16,14 @@ module Core
       response.headers["Cache-Control"] = "no-store"
       response.headers["Referrer-Policy"] = "no-referrer"
       flow = session.delete(:core_oidc_flow)
-      raise Oidc::Error, "authorization failed" if params.key?(:error)
 
       claims = Oidc.new.finish(flow: flow, state: params[:state],
-        code: params[:code], issuer: params[:iss], callback_url: request.base_url + request.path)
-      user = Identity.user_for(claims)
-      raise Oidc::Error, "account is not active" unless user
+        code: params[:code], issuer: params[:iss], callback_url: request.base_url + request.path,
+        authorization_error: params.key?(:error))
 
-      Session.for_token(session[:core_token]).delete_all
+      token = Session.issue_for_identity!(claims, replacing: session[:core_token])
       reset_session
-      session[:core_token] = Session.issue!(user)
+      session[:core_token] = token
       redirect_to user_home_path
     end
   end

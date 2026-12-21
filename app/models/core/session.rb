@@ -5,17 +5,35 @@ module Core
     LIFETIME = 2.hours
 
     def self.issue!(user)
-      account = Core::Account.find(user.id)
+      issue_for_account!(user.id)
+    end
+
+    def self.issue_for_identity!(claims, replacing: nil)
+      user_id = Identity.verified(claims).pick(:user_id)
+      raise ActiveRecord::RecordNotFound unless user_id
+
+      issue_for_account!(user_id) do
+        # Recheck under the same account lock used by unlink and suspension.
+        raise ActiveRecord::RecordNotFound unless Identity.verified(claims).exists?(user_id: user_id)
+
+        for_token(replacing).delete_all
+      end
+    end
+
+    def self.issue_for_account!(user_id)
+      account = Account.find(user_id)
       account.with_lock do
         raise ActiveRecord::RecordNotFound unless account.state == "active"
 
+        yield if block_given?
         token = SecureRandom.urlsafe_base64(32)
         now = Time.current
-        create!(user_id: user.id, token_digest: Digest::SHA256.hexdigest(token),
+        create!(user_id: user_id, token_digest: Digest::SHA256.hexdigest(token),
           expires_at: now + LIFETIME, idle_until: now + IDLE)
         token
       end
     end
+    private_class_method :issue_for_account!
 
     def self.for_token(token)
       return none unless token.is_a?(String) && token.match?(/\A[A-Za-z0-9_-]{43}\z/)
