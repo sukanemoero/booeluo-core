@@ -1,0 +1,24 @@
+#!/bin/sh
+# Validate generated service units without installing or starting them.
+set -eu
+if ! systemctl --user show-environment >/dev/null 2>&1; then
+  echo "A systemd user manager is required for Quadlet generation verification" >&2
+  exit 1
+fi
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/core-quadlet-check.XXXXXXXX")
+# The scratch directory is unique to this invocation; remove only rendered units.
+trap 'rm -f "$scratch"/*.network "$scratch"/*.volume "$scratch"/*.container; rmdir "$scratch"' EXIT
+for file in deploy/core/*.network deploy/core/*.volume; do
+  cp "$file" "$scratch/"
+done
+image=localhost/core-quadlet-validation@sha256:0000000000000000000000000000000000000000000000000000000000000000
+for template in deploy/core/*.container.in; do
+  unit=$(basename "$template" .in)
+  sed -e "s|@CORE_IMAGE_DIGEST@|$image|g" \
+    -e "s|@POSTGRES_IMAGE_DIGEST@|$image|g" \
+    -e "s|@CORE_NONSECRET_CONFIG@|$scratch/environment|g" \
+    -e "s|@CORE_TMPFS_MATERIAL@|$scratch/app-material|g" \
+    -e "s|@CORE_DB_TMPFS_MATERIAL@|$scratch/db-material|g" \
+    -e "s|@CORE_MEDIA@|$scratch/media|g" "$template" > "$scratch/$unit"
+done
+QUADLET_UNIT_DIRS=$scratch systemd-analyze --user --generators=true verify core-app.service core-db.service
