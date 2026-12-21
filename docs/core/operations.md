@@ -1,144 +1,90 @@
-# Core rootless operations
+# Core Operations
 
-## Build and acceptance
+## Deployment
 
-Use Podman under a non-root account with working user namespaces. Use
-`script/core/verify-rootless` for every container command. The workflow pins
-Ruby, Node and PostgreSQL OCI base manifest digests. Build on an ephemeral
-worker, separately from production. Pull the reviewed digests and run:
+Use the [Rootless Podman build](../../README.md#getting-started) and
+[Quadlet templates](../../deploy/core). Render templates with pinned images
+and deployment-specific paths. Pre-pull the images, then install the rendered
+files as systemd user units through the Booeluo platform.
 
-```sh
-script/core/verify-rootless build --pull=never \
-  --build-arg "RUBY_IMAGE=$RUBY_IMAGE" --build-arg "NODE_IMAGE=$NODE_IMAGE" \
-  -t localhost/booeluo/core:review .
-script/core/acceptance localhost/booeluo/core:review "$POSTGRES_IMAGE"
-```
+Provision an encrypted PostgreSQL 18 volume at
+`/var/lib/postgresql/18/docker` for the supplied DB unit. Confirm the selected
+image's UID and namespace mapping before populating it. Keep the database on its
+internal network with no host port or internet route. The app template exposes
+mTLS only on host loopback at port 8443. Keep management routes off public ingress.
 
-The test isolates PostgreSQL with `--network=none` and a private synthetic Unix
-socket; local trust on that socket is acceptance-only. It is not used by the
-production Quadlets. There is no Docker or engine socket path. Read-only
-runtime and non-root are verified in the test. OCI digest promotion, signature
-verification, SBOM/provenance and worker provisioning belong in reviewed
-distribution CI; this repository does not apply host policies.
+Validate cross-user isolation, network egress, seccomp, available LSM controls,
+resource limits, and read-only mounts on the target host. Do not use privileged
+containers, host networking, or container-engine sockets.
 
-## Production prerequisites
+## Configuration and Trust
 
-Use reviewed Core-specific Quadlet templates under `deploy/core/`. Substitute
-digest-pinned image refs and operator-provisioned paths, and pre-pull those
-reviewed images before installing the templates as
-systemd user units. Run app and DB in separate containers/namespaces; the Core
-user owns the app/DB networks, and edge and decoder use separate lower-privilege
-accounts. Neither edge nor decoder shares the DB network. The untrusted decoder
-service is absent until its placement and sandbox are approved. Never add any
-host engine socket, privileged mode, host network or plaintext port. Verify
-default seccomp, active SELinux/AppArmor, host user namespace mapping, read-only
-root, explicit tmpfs, process limits, disabled core dumps, mounted volume labels,
-no usable egress from DB and no forwarding from the dual-homed app.
-The proposed DB topology needs peer, egress and cross-user verification.
+Use [core.env.example](../../deploy/core/core.env.example) for non-secret
+configuration. Mount the session key, database URL, and TLS material at
+`/run/core` on tmpfs, readable only by the mapped service UID. The
+[runtime entrypoint](../../script/core/runtime) lists the required filenames.
+Security supplies and rotates certificates; review swap, dumps, and backup
+protection for key material.
 
-The app listens for mTLS at host loopback 8443; only reviewed ingress/workload
-peers get certificates from the dedicated client CA configured for Puma.
-Require dedicated issuer policy and peer-identity validation at ingress;
-Puma verifies a client certificate chain to its configured CA, not a workload
-SAN allowlist. Do not use a shared multipurpose CA here. Keep admin routes off
-public ingress. The DB has no published port and demands client-certificate
-authentication with CN mapped to the database role. The app requires
-`sslmode=verify-full` using the DB DNS name and scoped CA. Certificate
-provisioning, short expiry and rotation overlap are owned by Security and
-distribution. A host agent must materialize private keys and runtime material
-in true tmpfs, readable only by the mapped application/service UID; the
-`/run/core` examples assume this. Define how swap, hibernation and dumps are
-protected. Never commit persistent key material. No host modifications or
-secrets are applied by these templates.
+The database requires certificate authentication. The Rails connection must
+use `sslmode=verify-full`, the database DNS name, and its scoped CA. Separate
+runtime, migration, and operator database roles. The runtime role must not
+disable triggers, alter schema, or administer roles. Use a dedicated client CA
+for Puma; certificate-chain validation is not a workload SAN allowlist.
 
-Provision the encrypted volume offline as a PostgreSQL 18 cluster before
-launch. The template expects data at `/var/lib/postgresql/18/docker` and the
-reviewed PostgreSQL image user mapped to 999. Verify exact image UID and
-namespace before populating. Use distinct runtime and schema owner/migration
-roles, no superuser/CREATEROLE/CREATEDB for Rails, limit audit/history permissions
-and access to backups. The schema owner runs migrations once using an explicit
-maintenance job with its own certificates. Do not give the runtime role rights
-to disable triggers or modify immutable history. Validate every native SQL path
-under the final role before rollout. Keep legacy original volumes read-only. Phase II stores new canonical originals
-and previews in PostgreSQL; include them in PostgreSQL capacity and restore plans.
-File-writing native compatibility paths remain gated.
+| Endpoint | Purpose |
+| --- | --- |
+| `/up` | Process liveness after startup. Cold startup requires PostgreSQL. |
+| `/core/v1/readiness` | Registry database reachability. |
+| `/core/v1/capabilities` | Configured features, not dependency health or authorization. |
 
-## Upgrade, migration, restore
+## Operator Access
 
-1. Pin current release/digest, DB version, native attachment/originals locations
-   and exact writable paths. Quiesce writers and make a consistent paired
-   snapshot of PostgreSQL and media. Make an encrypted off-host copy and retain
-   keys according to the owner's decision. Protect legacy credential columns.
-2. Restore the paired backup in an isolated network. Reconcile counts, native
-   IDs, ownership, favorites/votes, references, checksums of originals and
-   schema/sequence values. A successful DB restore alone does not verify media.
-3. Load the pre-Core database with `db/structure.sql` for synthetic testing or
-   use `pg_restore` on a copy. Run `bundle exec rails db:migrate` as the
-   migrator. Never run `db:reset` or load structure over an existing database.
-   Core migrations are additive; the registry down migration refuses to discard
-   history. The account migration is reversible only before linked state is in use.
-4. Migrate verified accounts in reviewed batches, exercise a non-privileged
-   account, suspend/revoke a synthetic user, compare core counts and test native
-   reads. The Rails app, PostgreSQL, Security and any future Backend/decoder can
-   restart independently. Use `/up` for process liveness after boot (cold Rails startup still requires PostgreSQL),
-   `/core/v1/readiness` for registry DB reachability,
-   and `/core/v1/capabilities` for installed features. OIDC probes neither
-   grant authentication nor report real Security health.
-5. Roll back the app image as a separate operation from the database. Keep Core
-   tables if the previous approved image is schema-compatible; explicitly block
-   retired credential and unsafe upload paths at ingress before any old image
-   can serve. Otherwise restore the paired snapshot in isolation and reconcile
-   post-snapshot writes before switching. Do not drop Core identity/revision
-   tables or silently reactivate old authentication.
+Account tasks use `core:account:{stage,fail,link,provision,suspend,unlink,reactivate}`.
+Group tasks use `core:group:{create,add_member,remove_member}`. Require
+`CORE_ACCOUNT_OPERATOR=enabled`, an effective `CORE_ACCOUNT_OPERATOR_ROLE`,
+audit-insert permission, and opaque `CORE_ACCOUNT_OPERATOR_REF` and
+`CORE_ACCOUNT_EVIDENCE_REF` values. Supply the verified tuple through
+`CORE_VERIFIED_ISSUER` and `CORE_VERIFIED_SUBJECT` when required.
 
+Registry tasks use `core:registry:{export,import,archive,permission}`, with
+`CORE_REGISTRY_OPERATOR=enabled` and an authorized `CORE_REGISTRY_OPERATOR_ROLE`.
+Import requires an approved native owner, source namespace,
+`CORE_REGISTRY_IMPORT_FILE`, and an out-of-band reference map in
+`CORE_REGISTRY_REFS_FILE`. Use `check` before `apply`. Confirm ownership
+and actor permissions before running any operator mutation.
 
-## Phase II workers and verification
+## Ingestion Workers
 
-Direct uploads remain off by default. Build the worker separately with Rootless
-Podman, using the reviewed Debian Trixie manifest digest verified below:
+Build the [worker image](../../deploy/core/ingestion/worker.build) with the
+pinned Debian image from the [acceptance workflow](../../.github/workflows/tests.yml).
+Provision the scanner adapter, ClamAV, and decoder as separate network-disabled
+containers. Update official ClamAV definitions in a separate updater, mount
+them read-only, and reload or restart ClamAV.
 
-```sh
-script/core/verify-rootless build --pull=never \
-  --build-arg DEBIAN_IMAGE=docker.io/library/debian@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea \
-  -f deploy/core/ingestion/worker.build -t localhost/booeluo/core-ingestion:review .
-script/core/verify-quadlets
-```
+Use dedicated mTLS identities for `rails.core.internal`,
+`scan.core.internal`, and `decode.core.internal`. Provision the worker Unix
+socket directories and the app-side `scan` and `decode` mount points under
+`/run/core`. Enable the
+[ingestion drop-in](../../deploy/core/ingestion/app-ingestion.conf.in) only after
+peer and socket checks pass. Use Local2 with default media URLs; direct upload
+is unavailable with custom file hosts or pretty image URLs.
 
-The Quadlet validator renders temporary app, DB and worker units plus the
-optional ingestion drop-in and checks generation via systemd-analyze --user.
-It does not install units. For deployment, render the three ingestion templates
-with pinned images and separate scanner/decoder and signature inputs. Keep
-all three without network reachability. Update and verify official ClamAV
-definitions in a separate updater, mount the accepted version read-only and
-reload or restart clamd. Fresh definitions are required even if the process is
-running. Rotate dedicated, short-lived worker and Rails transport identities
-through Security. The worker peer SANs are rails.core.internal,
-scan.core.internal and decode.core.internal. Expose only each required socket.
-Document file ownership, labels and effective cross-user traversal restrictions
-on the target host. Under the app identity tmpfs directory, create empty scan
-and decode directories before composing nested read-only socket mounts. Enable
-the rendered app-ingestion.conf drop-in only after app, socket and certificate
-verification. Never mount the container engine socket.
+Schedule `core:session:prune`, `core:ingestion:prune`, and
+`core:execution:prune` from a protected maintenance runner.
 
-The live worker acceptance is opt-in. Pass
-CORE_INGESTION_WORKER_IMAGE, CORE_CLAMD_IMAGE and CORE_CLAMD_SIGNATURES to
-script/core/acceptance and use a TMPDIR mounted as tmpfs for fixture keys.
-The acceptance verifies synthetic publication through real scanner/decoder
-workers, the harmless EICAR test string, recovery of a native original and
-preview on PostgreSQL restore, and accepts no production material. Use a
-current official signature directory. The manual GitHub Actions job validates
-the OpenAPI document semantically, parses generated units, runs the disposable
-Rails baseline and builds/tests the sandboxed decoder. It does not require live
-IdP, Backend or fresh ClamAV signatures.
+## Migration, Backup, and Rollback
 
-Run core:ingestion:prune and core:execution:prune on a protected maintenance
-schedule. Published originals are excluded from staging cleanup. Back up both
-PostgreSQL and legacy media; rollback an app without deleting new registry,
-account or ingestion tables. An older app build cannot serve the new
-database-backed originals, so either keep a compatible read path or use an
-isolated, reconciled restore for rollback.
-
-For the historical suite, use the same pinned Ruby/Node inputs with
-Containerfile --target historical-tests, then run
-script/core/historical-acceptance TEST_IMAGE POSTGRES_IMAGE. This is a separate
-release gate, and does not affect the passing Core acceptance result.
+1. Pin the release, database version, and media paths. Quiesce writers and
+   take an encrypted, consistent backup of PostgreSQL and legacy media.
+2. Restore both in isolation. Verify native IDs, associations, revisions,
+   grants, and original and preview digests. Check database sequences.
+3. Run `bundle exec rails db:migrate` with the migration role. Use
+   [db/structure.sql](../../db/structure.sql) only to seed disposable tests,
+   never to overwrite an existing database.
+4. Test native reads and authorized writes before switching traffic. Keep
+   the legacy media mount read-only.
+5. For rollback, retain Core tables and confirm the previous image can read
+   the current schema and database-backed media. Keep retired authentication
+   and unsafe upload routes blocked. If incompatible, restore the paired
+   backup in isolation and reconcile post-backup writes before switching.
