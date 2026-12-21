@@ -1,0 +1,12 @@
+<%= render "navigation" %>
+<h1>Core accounts</h1>
+<p>Identity linking and account state changes require a verified operator procedure.</p>
+<ul>
+  <% @accounts.each do |account| %>
+    <li>#<%= account.user_id %> <%= account.user.name %> — <%= account.state %> —
+      <%= pluralize(@identities.fetch(account.user_id, 0), "identity mapping") %></li>
+  <% end %>
+</ul>
+<% if @next %>
+  <%= link_to "Next accounts", core_manage_accounts_path(after: @next) %>
+<% end %>

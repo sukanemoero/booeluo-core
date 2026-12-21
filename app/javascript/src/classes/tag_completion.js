@@ -361,7 +361,7 @@ export default class TagCompletion {
         continue;
       }
       if ((oldTags == null) && tag.indexOf(':') === -1) {
-        if (this.tag_data.indexOf('`' + tag + '`') === -1) {
+        if (!(this.tag_data ?? '').includes('`' + tag + '`')) {
           continue;
         }
       }

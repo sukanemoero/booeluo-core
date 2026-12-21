@@ -7,6 +7,9 @@
           <% if @current_user.is_anonymous? %>
             <li><%= link_to t('.account.login'), { controller: '/user', :action => :login }, { :id => 'login-link', :class => 'login-button' } %></li>
           <% else %>
+            <% if @current_user.is_member_or_higher? %>
+              <li><%= link_to "Core management", core_manage_path %></li>
+            <% end %>
             <li><%= link_to t('.account.profile'), controller: '/user', :action => :show, :id => @current_user.id %></li>
             <li><%= link_to t('.account.mail'), controller: '/dmail', :action => :inbox %></li>
             <li><%= link_to t('.account.favorites'), controller: '/post', :action => :index, :tags => "order:vote vote:3:#{@current_user.name}" %></li>

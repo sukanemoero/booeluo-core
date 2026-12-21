@@ -1,0 +1,44 @@
+<%= render "navigation" %>
+<h1><%= @resource.name %></h1>
+<p><%= @resource.kind.capitalize %> #<%= @resource.id %>, generation <%= @resource.generation %></p>
+<h2>Revisions</h2>
+<ul>
+  <% @revisions.each do |revision| %>
+    <li>
+      #<%= revision.id %> — <%= revision.created_at %>
+      <% if @resource.active_revision_id == revision.id %>
+        (Active)
+      <% elsif @editable %>
+        <%= button_to "Activate revision #{revision.id}", core_manage_activate_path(@resource.id),
+              params: { generation: @resource.generation, revision_id: revision.id },
+              form: { data: { confirm: "Activate revision #{revision.id}?" } } %>
+      <% end %>
+    </li>
+  <% end %>
+</ul>
+<% if @next %>
+  <%= link_to "Next revisions", core_manage_resource_path(@resource.id, after: @next) %>
+<% end %>
+<% if @editable %>
+  <h2>New revision</h2>
+  <%= form_with url: core_manage_revise_path(@resource.id), local: true do |form| %>
+    <%= form.hidden_field :generation, value: @resource.generation %>
+    <%= render "configuration", form: form %>
+    <%= form.submit "Save draft revision" %>
+  <% end %>
+<% end %>
+<% if @manageable %>
+  <h2>Current permissions (up to 50)</h2>
+  <ul>
+    <% @grants.each do |grant| %>
+      <li><%= grant.permission %> — <%= grant.user_id ? "User ##{grant.user_id}" : "Group ##{grant.group_id}" %></li>
+    <% end %>
+  </ul>
+  <p>Grant and archive changes require the restricted operator procedure.</p>
+  <h2>Recent audit events</h2>
+  <ul>
+    <% @events.each do |event| %>
+      <li><%= event.occurred_at %> — <%= event.action %> by user #<%= event.actor_id %></li>
+    <% end %>
+  </ul>
+<% end %>

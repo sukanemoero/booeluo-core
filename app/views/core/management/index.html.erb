@@ -1,0 +1,26 @@
+<%= render "navigation" %>
+<h1>Core management</h1>
+<dl>
+  <dt>Security sign-in</dt>
+  <dd><%= @authentication ? "Configured (provider availability is not probed)" : "Unavailable: provider not configured" %></dd>
+  <dt>Image ingestion</dt>
+  <dd><%= @ingestion ? "Configured" : "Unavailable: publication gate closed" %></dd>
+</dl>
+<h2>Resources</h2>
+<%= form_with url: core_manage_path, method: :get, local: true do |form| %>
+  <%= form.label :kind, "Resource kind" %>
+  <%= form.select :kind, Core::Resource::KINDS, include_blank: "All kinds", selected: @kind %>
+  <%= form.submit "Filter" %>
+<% end %>
+<% if @resources.empty? %>
+  <p>No resources match your permissions and filters.</p>
+<% else %>
+  <ul>
+    <% @resources.each do |resource| %>
+      <li><%= link_to resource.name, core_manage_resource_path(resource.id) %> (<%= resource.kind %>)</li>
+    <% end %>
+  </ul>
+<% end %>
+<% if @next %>
+  <%= link_to "Next page", core_manage_path(after: @next, kind: @kind) %>
+<% end %>

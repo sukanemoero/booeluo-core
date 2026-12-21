@@ -168,6 +168,7 @@ class CoreAcceptance < Minitest::Test
       response = JSON.parse(creation.body)
       assert_equal 0, response.fetch("generation")
       refute_includes creation.body, "security:synthetic"
+      assert_management(http, base, authenticated, csrf)
       logout = http.delete("#{base}/session.json", authenticated.merge("HTTP_X_CSRF_TOKEN" => csrf))
       assert_equal 204, logout.status
       assert_equal 401, http.get("#{base}/core/v1/resources", authenticated).status
@@ -217,6 +218,31 @@ class CoreAcceptance < Minitest::Test
   end
 
   private
+
+  def assert_management(http, base, authenticated, csrf)
+    assert_equal 200, http.get("#{base}/core/manage?kind=connection", authenticated).status
+    form = http.get("#{base}/core/manage/new", authenticated)
+    assert_equal 200, form.status
+    assert_includes form.body, "Create draft"
+    assert_equal 403, http.get("#{base}/core/manage/accounts", authenticated.merge("HTTP_ACCEPT" => "application/json")).status
+
+    creation = http.post("#{base}/core/manage", authenticated.merge("HTTP_X_CSRF_TOKEN" => csrf,
+      params: { name: "Management draft", kind: "connection", configuration: JSON.generate(settings: {
+        protocol: "https-json", endpoint: "https://operator.invalid/v1", credential_ref: "security:management"
+      }) }))
+    assert_equal 303, creation.status
+    page = http.get(creation["Location"], authenticated)
+    assert_equal 200, page.status
+    assert_includes page.body, "Management draft"
+    refute_includes page.body, "security:management"
+    button = Nokogiri::HTML(page.body).at_css('form[action$="/activation"]')
+    activation = http.post("#{base}#{button["action"]}", authenticated.merge(params: {
+      authenticity_token: button.at_css('input[name="authenticity_token"]')["value"],
+      generation: button.at_css('input[name="generation"]')["value"],
+      revision_id: button.at_css('input[name="revision_id"]')["value"]
+    }))
+    assert_equal 303, activation.status
+  end
 
   def cookie_from(response)
     Array(response["Set-Cookie"]).flat_map { |value| value.split("\n") }

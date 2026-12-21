@@ -1,0 +1,10 @@
+<p>
+  <%= form.label :configuration, "Revision configuration (JSON)" %><br>
+  <%= form.text_area :configuration, required: true, rows: 8, cols: 55,
+        placeholder: '{"settings": {}, "dependency_id": null, "bindings": []}',
+        aria: { describedby: "core-configuration-help" } %>
+</p>
+<p id="core-configuration-help">
+  Supply settings for the selected kind. Use revision IDs for dependencies and bindings.
+  Enter only an opaque credential reference where required.
+</p>

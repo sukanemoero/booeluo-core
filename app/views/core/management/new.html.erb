@@ -1,0 +1,8 @@
+<%= render "navigation" %>
+<h1>New resource</h1>
+<%= form_with url: core_manage_path, local: true do |form| %>
+  <p><%= form.label :name %> <%= form.text_field :name, required: true, maxlength: 120 %></p>
+  <p><%= form.label :kind %> <%= form.select :kind, Core::Resource::KINDS %></p>
+  <%= render "configuration", form: form %>
+  <%= form.submit "Create draft" %>
+<% end %>

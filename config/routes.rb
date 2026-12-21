@@ -13,6 +13,19 @@ Rails.application.routes.draw do
     post "resources/:id/activation", action: :activate, constraints: { id: /[1-9][0-9]{0,18}/ }
   end
 
+  scope "core/manage", controller: "core/management", defaults: { format: :html } do
+    get "/" => :index, as: :core_manage
+    post "/" => :create
+    get "new" => :new, as: :core_manage_new
+    get "accounts" => :accounts, as: :core_manage_accounts
+    get "groups" => :groups, as: :core_manage_groups
+    scope "resources/:id", constraints: { id: /[1-9][0-9]{0,18}/ } do
+      get "/" => :show, as: :core_manage_resource
+      post "revisions" => :revise, as: :core_manage_revise
+      post "activation" => :activate, as: :core_manage_activate
+    end
+  end
+
   # Admin
   get "admin" => "admin#index"
   get "admin/index" => "admin#index" # FIXME: remove this

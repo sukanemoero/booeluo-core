@@ -1,0 +1,8 @@
+<nav aria-label="Core management">
+  <%= link_to "Core overview", core_manage_path %>
+  | <%= link_to "New resource", core_manage_new_path %>
+  <% if @current_user.is_admin_or_higher? %>
+    | <%= link_to "Accounts", core_manage_accounts_path %>
+    | <%= link_to "Groups", core_manage_groups_path %>
+  <% end %>
+</nav>
