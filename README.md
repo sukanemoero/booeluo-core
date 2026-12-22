@@ -42,13 +42,13 @@ make build
 make test
 ```
 
-`make test` uses a disposable database. To deploy an independent instance,
-[provision its configuration, TLS material, and storage](docs/core/operations.md#configuration-and-trust),
-then run `make up`. Use `make status` and `make logs` to check it,
-`make restart` to reload a deployment, and `make down` to stop it.
+`make test` uses a disposable database. For standalone Rootless Podman
+installation (managed PG18 or external PostgreSQL, local TLS certificates, and
+peer OIDC wiring), see [docs/core/install.md](docs/core/install.md).
 
 ## Documentation
 
+- [Standalone installation](docs/core/install.md)
 - [Architecture](docs/core/implementation.md)
 - [Integration contracts](docs/core/contracts.md)
 - [OpenAPI specification](docs/core/openapi.yml)

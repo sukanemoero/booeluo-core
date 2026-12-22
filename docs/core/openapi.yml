@@ -186,6 +186,58 @@ paths:
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
+  /ingestions:
+    post:
+      operationId: createCoreIngestion
+      description: Submit an image (up to CORE_MAX_UPLOAD_BYTES, default 16 MiB) through the mandatory ClamAV + isolated Pillow decode gate.
+      security: [{ AccessToken: [] }, { BrowserSession: [], CSRF: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        '200': { description: Idempotent replay of an existing published ingestion }
+        '201': { description: New image verified and published }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /posts/{post_id}/original:
+    get:
+      operationId: getPostOriginal
+      description: Stream canonical verified original bytes with X-Booeluo-SHA256 and nosniff headers.
+      security: [{ AccessToken: [] }, { BrowserSession: [] }]
+      parameters:
+        - name: post_id
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
+      responses:
+        '200': { description: Verified original media bytes }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /posts/{post_id}/tags/additive:
+    post:
+      operationId: addPostTagsAdditive
+      description: Strictly additive, idempotent, digest-guarded tag writeback. Never removes existing tags.
+      security: [{ AccessToken: [] }, { BrowserSession: [], CSRF: [] }]
+      parameters:
+        - name: post_id
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
+      responses:
+        '200': { description: Additive tags applied or replayed }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /execution-snapshot:
     post:
       operationId: redeemExecutionGrant
@@ -371,13 +423,37 @@ components:
                 protocol: { const: https-json }
                 endpoint: { type: string, maxLength: 512 }
                 credential_ref: { type: string, pattern: '^security:[a-zA-Z0-9_-]{1,96}$' }
+                credential_version: { type: integer, minimum: 1, maximum: 1000000 }
+                provider: { type: string, enum: [openai_compatible, openrouter, groq, litellm, ollama, vllm, custom] }
+                dialect: { type: string, enum: [openai_v1, ollama_native, custom_json] }
+                auth: { type: string, enum: [bearer, api_key_header] }
+                tls_policy_ref: { type: string, pattern: '^security:[a-zA-Z0-9_-]{1,96}$' }
+                connect_timeout_seconds: { type: integer, minimum: 1, maximum: 30 }
+                read_timeout_seconds: { type: integer, minimum: 1, maximum: 120 }
+                max_request_bytes: { type: integer, minimum: 1024, maximum: 16777216 }
+                capabilities: { type: array, items: { type: string, enum: [chat, embeddings, image_generation, vision, speech_to_text, text_to_speech] } }
+                enabled: { type: boolean }
             - type: object
               required: [model_code]
               additionalProperties: false
               properties:
                 model_code: { type: string, minLength: 1, maxLength: 120 }
+                display_name: { type: string, minLength: 1, maxLength: 120 }
+                capabilities: { type: array, items: { type: string, enum: [chat, embeddings, image_generation, vision, speech_to_text, text_to_speech] } }
+                modalities: { type: array, items: { type: string, enum: [text, image, audio, video] } }
+                embedding_dimensions: { type: integer, minimum: 1, maximum: 65536 }
+                context_window: { type: integer, minimum: 1, maximum: 1048576 }
+                max_output_tokens: { type: integer, minimum: 1, maximum: 1048576 }
             - type: object
               additionalProperties: false
+              properties:
+                overrides:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    temperature: { type: number, minimum: 0, maximum: 2 }
+                    top_p: { type: number, exclusiveMinimum: 0, maximum: 1 }
+                    max_output_tokens: { type: integer, minimum: 1, maximum: 1048576 }
             - type: object
               required: [semantics_version, timeout_seconds]
               additionalProperties: false

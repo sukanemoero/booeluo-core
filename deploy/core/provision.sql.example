@@ -1,0 +1,34 @@
+-- Idempotent DBA role provisioning for Booeluo Core (PostgreSQL 18)
+-- Run as DBA/bootstrap role only; NEVER run Core runtime as superuser or migrator.
+--
+-- Recommended pg_ident.conf mapping (CN -> PG role):
+--   booeluo_map  core_migrator  core_migrator
+--   booeluo_map  core_runtime   core_runtime
+-- Recommended pg_hba.conf entries:
+--   hostnossl all all 0.0.0.0/0 reject
+--   hostssl   booeluo_core core_migrator 0.0.0.0/0 cert map=booeluo_map clientcert=verify-full
+--   hostssl   booeluo_core core_runtime  0.0.0.0/0 cert map=booeluo_map clientcert=verify-full
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'core_migrator') THEN
+    CREATE ROLE core_migrator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'core_runtime') THEN
+    CREATE ROLE core_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+  END IF;
+END
+$$;
+
+-- Create database booeluo_core owned by core_migrator if not already created:
+-- CREATE DATABASE booeluo_core OWNER core_migrator;
+
+-- Run the following inside booeluo_core after migrations:
+GRANT CONNECT ON DATABASE booeluo_core TO core_runtime;
+GRANT USAGE ON SCHEMA public TO core_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO core_runtime;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO core_runtime;
+ALTER DEFAULT PRIVILEGES FOR ROLE core_migrator IN SCHEMA public
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO core_runtime;
+ALTER DEFAULT PRIVILEGES FOR ROLE core_migrator IN SCHEMA public
+  GRANT USAGE, SELECT ON SEQUENCES TO core_runtime;

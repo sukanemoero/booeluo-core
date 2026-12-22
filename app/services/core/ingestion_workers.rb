@@ -12,7 +12,10 @@ module Core
   class IngestionWorkers
     class Rejected < StandardError; end
     Unavailable = IngestionGate::Unavailable
-    MAX_BYTES = 1_048_576
+    DEFAULT_MAX_BYTES = 16_777_216
+    MIN_MAX_BYTES = 1_048_576
+    MAX_MAX_BYTES = 67_108_864
+    MAX_BYTES = DEFAULT_MAX_BYTES
     MAX_PREVIEW = 262_144
     MAX_AGE = 30
     SOCKETS = { "scan" => "/run/core/scan/worker.sock", "decode" => "/run/core/decode/worker.sock" }.freeze
@@ -20,9 +23,25 @@ module Core
     KEY = "/run/core/ingestion_key"
     CA = "/run/core/ingestion_ca"
 
+    def self.max_bytes
+      raw = ENV["CORE_MAX_UPLOAD_BYTES"]
+      return DEFAULT_MAX_BYTES if raw.nil? || raw.empty?
+
+      val = Integer(raw, 10)
+      return DEFAULT_MAX_BYTES unless val.between?(MIN_MAX_BYTES, MAX_MAX_BYTES)
+
+      val
+    rescue ArgumentError, TypeError
+      DEFAULT_MAX_BYTES
+    end
+
     def self.configured?
       [CERT, KEY, CA].all? { |path| File.file?(path) && File.readable?(path) } &&
         SOCKETS.values.all? { |path| File.socket?(path) }
+    end
+
+    def self.ready?
+      configured?
     end
 
     def self.format_of(bytes)
@@ -79,7 +98,7 @@ module Core
       context.ca_file = CA
       context.verify_mode = OpenSSL::SSL::VERIFY_PEER
       context.verify_hostname = true
-      Timeout.timeout(8) do
+      Timeout.timeout(15) do
         UNIXSocket.open(SOCKETS.fetch(role)) do |socket|
           tls = OpenSSL::SSL::SSLSocket.new(socket, context)
           tls.hostname = "#{role}.core.internal"

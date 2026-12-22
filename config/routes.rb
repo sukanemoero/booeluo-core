@@ -3,6 +3,11 @@ Rails.application.routes.draw do
   get "core/auth/callback" => "core/auth#callback"
   get "up" => "rails/health#show"
   post "core/v1/execution-snapshot" => "core/execution#create"
+  post "core/v1/ingestions" => "core/media#create_ingestion"
+  get "core/v1/posts/:post_id/original" => "core/media#original",
+    constraints: { post_id: /[1-9][0-9]{0,18}/ }
+  post "core/v1/posts/:post_id/tags/additive" => "core/media#add_tags",
+    constraints: { post_id: /[1-9][0-9]{0,18}/ }
   scope "core/v1", controller: "core/registry", defaults: { format: :json } do
     get "capabilities", action: :capabilities
     get "readiness", action: :readiness

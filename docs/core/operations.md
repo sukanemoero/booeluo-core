@@ -115,7 +115,7 @@ updater, then reload or restart ClamAV.
 Use dedicated mTLS identities for `rails.core.internal`,
 `scan.core.internal`, and `decode.core.internal`. Under `CORE_RUNTIME_DIR`, provision
 `sockets/scan`, `sockets/decode`, and `sockets/clamd` and the app mount
-points `app/scan` and `app/decode`. Put `cert`, `key`, and `client_ca` in each
+points `$runtime/sockets/scan` and `$runtime/sockets/decode`. Put `cert`, `key`, and `client_ca` in each
 of `scan/` and `decode/`, and `ingestion_cert`, `ingestion_key`, and
 `ingestion_ca` in `app/`. Enable only after trust and socket checks pass. Use Local2 with default media URLs; direct upload
 is unavailable with custom file hosts or pretty image URLs.

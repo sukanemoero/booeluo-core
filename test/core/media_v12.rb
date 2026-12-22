@@ -1,0 +1,191 @@
+# Rails runner, synthetic core_acceptance database only.
+require "minitest/autorun"
+require "rack/mock"
+require "stringio"
+
+class CoreMediaV12Acceptance < Minitest::Test
+  PNG = Base64.strict_decode64("iVBORw0KGgoAAAANSUhEUgAAABQAAAAeCAIAAACjcKk8AAAAIklEQVR4nGP8//8/A7mAiWydo5pHNY9qHtU8qnlU8xDQDAA1eAM5pHzkHQAAAABJRU5ErkJggg==").freeze
+  JPEG = Base64.strict_decode64("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAeABQDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAAP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AL+AAAAAAAD/2Q==").freeze
+
+  def setup
+    raise "Disposable database required" unless ActiveRecord::Base.connection_db_config.database == "core_acceptance"
+
+    @db = ActiveRecord::Base.connection
+    @db.begin_transaction(joinable: false)
+    settings = {
+      "CORE_ACCOUNT_OPERATOR" => "enabled", "CORE_ACCOUNT_OPERATOR_ROLE" => @db.select_value("SELECT current_user"),
+      "CORE_OIDC_ISSUER" => "https://media-issuer.invalid", "CORE_OIDC_CLIENT_ID" => "core-browser",
+      "CORE_OIDC_AUTHORIZATION_URL" => "https://media-issuer.invalid/authorize",
+      "CORE_OIDC_TOKEN_URL" => "https://media-issuer.invalid/token", "CORE_OIDC_JWKS_URL" => "https://media-issuer.invalid/jwks",
+      "CORE_OIDC_REDIRECT_URI" => "https://core.invalid/core/auth/callback",
+      "CORE_OIDC_API_AUDIENCE" => "core-api", "CORE_OIDC_API_CLIENTS" => "frontend-gateway",
+      "CORE_DIRECT_INGESTION" => "1", "CORE_MAX_UPLOAD_BYTES" => "1048576"
+    }
+    @env_keys = settings.keys
+    @previous = ENV.to_h.slice(*@env_keys)
+    ENV.update(settings)
+    @issuer = settings.fetch("CORE_OIDC_ISSUER")
+    operator = Core::AccountOperator.new(operator_ref: "synthetic", evidence_ref: "media:fixture")
+    @user = operator.provision!(name: "media_owner", issuer: @issuer, subject: "media-sub").user
+    @key = OpenSSL::PKey::RSA.generate(2048)
+    @http = Rack::MockRequest.new(Rails.application)
+    @request = Core::HttpsJson.method(:request)
+    jwk = JWT::JWK.new(@key.public_key, kid: "media-kid")
+    Core::Oidc::JWKS_CACHE.clear
+    Core::HttpsJson.define_singleton_method(:request) { |_, _| { "keys" => [jwk.export.transform_keys(&:to_s)] } }
+    @configured = Core::IngestionWorkers.method(:configured?)
+    @exchange = Core::IngestionWorkers.instance_method(:exchange)
+    Core::IngestionWorkers.define_singleton_method(:configured?) { true }
+    fixture = method(:worker_reply)
+    Core::IngestionWorkers.define_method(:exchange) { |role, req| fixture.call(role, req) }
+    @calls = []
+  end
+
+  def teardown
+    Core::HttpsJson.define_singleton_method(:request, @request) if @request
+    Core::Oidc::JWKS_CACHE.clear
+    if @configured
+      Core::IngestionWorkers.define_singleton_method(:configured?, @configured)
+      Core::IngestionWorkers.define_method(:exchange, @exchange)
+      Core::IngestionWorkers.send(:private, :exchange)
+    end
+    @db.rollback_transaction if @db&.transaction_open?
+    @env_keys&.each { |name| ENV.delete(name) }
+    ENV.update(@previous || {})
+  end
+
+  def test_readiness_reflects_real_ingestion_state
+    res = @http.get("https://core.invalid/core/v1/readiness")
+    assert_equal 200, res.status
+    assert_equal true, JSON.parse(res.body).fetch("ingestion")
+
+    ENV["CORE_DIRECT_INGESTION"] = "0"
+    res2 = @http.get("https://core.invalid/core/v1/readiness")
+    assert_equal 200, res2.status
+    assert_equal false, JSON.parse(res2.body).fetch("ingestion")
+  end
+
+  def test_bearer_ingestion_original_readback_and_additive_writeback
+    upload_token = api_token("core.uploads.write")
+    read_token = api_token("core.library.read")
+    write_token = api_token("core.library.write")
+
+    # 1) Create ingestion via Bearer
+    boundary = "----BooeluoTestBoundary"
+    body = multipart_body(boundary, PNG, tags: "human_tag", rating: "safe")
+    res = @http.post("https://core.invalid/core/v1/ingestions",
+      "HTTP_AUTHORIZATION" => "Bearer #{upload_token}",
+      "HTTP_IDEMPOTENCY_KEY" => "ing-001",
+      "CONTENT_TYPE" => "multipart/form-data; boundary=#{boundary}",
+      input: body)
+    assert_equal 201, res.status, res.body
+    created = JSON.parse(res.body)
+    post_id = created.fetch("post_id")
+    assert_equal Digest::SHA256.hexdigest(PNG), created.fetch("sha256")
+    assert_equal %w[scan decode scan], @calls
+
+    # 2) Idempotent replay returns 200 with same post_id
+    replay = @http.post("https://core.invalid/core/v1/ingestions",
+      "HTTP_AUTHORIZATION" => "Bearer #{upload_token}",
+      "HTTP_IDEMPOTENCY_KEY" => "ing-001",
+      "CONTENT_TYPE" => "multipart/form-data; boundary=#{boundary}",
+      input: body)
+    assert_equal 200, replay.status
+    assert_equal post_id, JSON.parse(replay.body).fetch("post_id")
+
+    # 3) Oversized upload (> CORE_MAX_UPLOAD_BYTES) returns 413
+    big_body = multipart_body(boundary, PNG + ("\x00" * 1_048_576), tags: "big", rating: "safe")
+    too_big = @http.post("https://core.invalid/core/v1/ingestions",
+      "HTTP_AUTHORIZATION" => "Bearer #{upload_token}",
+      "HTTP_IDEMPOTENCY_KEY" => "ing-big",
+      "CONTENT_TYPE" => "multipart/form-data; boundary=#{boundary}",
+      input: big_body)
+    assert_equal 413, too_big.status
+
+    # 4) Original media readback (SHA-256 + nosniff)
+    orig = @http.get("https://core.invalid/core/v1/posts/#{post_id}/original",
+      "HTTP_AUTHORIZATION" => "Bearer #{read_token}")
+    assert_equal 200, orig.status
+    assert_equal PNG, orig.body.b
+    assert_equal "nosniff", orig["X-Content-Type-Options"]
+    assert_equal Digest::SHA256.hexdigest(PNG), orig["X-Booeluo-SHA256"]
+
+    # Wrong scope rejected
+    assert_equal 401, @http.get("https://core.invalid/core/v1/posts/#{post_id}/original",
+      "HTTP_AUTHORIZATION" => "Bearer #{upload_token}").status
+
+    # 5) Additive tag writeback preserves human_tag and enforces digest CAS
+    initial_digest = "sha256:#{Digest::SHA256.hexdigest("human_tag")}"
+    wb_bad = @http.post("https://core.invalid/core/v1/posts/#{post_id}/tags/additive",
+      "HTTP_AUTHORIZATION" => "Bearer #{write_token}",
+      "CONTENT_TYPE" => "application/json",
+      input: JSON.generate({
+        idempotency_key: "wb-bad",
+        expected_tag_digest: "sha256:#{"0" * 64}",
+        add_tags: ["ai_tag"]
+      }))
+    assert_equal 409, wb_bad.status
+
+    wb_ok = @http.post("https://core.invalid/core/v1/posts/#{post_id}/tags/additive",
+      "HTTP_AUTHORIZATION" => "Bearer #{write_token}",
+      "CONTENT_TYPE" => "application/json",
+      input: JSON.generate({
+        idempotency_key: "wb-001",
+        expected_tag_digest: initial_digest,
+        add_tags: ["ai_tag", "human_tag"]
+      }))
+    assert_equal 200, wb_ok.status, wb_ok.body
+    wb_json = JSON.parse(wb_ok.body)
+    assert_equal %w[ai_tag human_tag], wb_json.fetch("tags")
+    assert_equal ["ai_tag"], wb_json.fetch("added")
+    assert_equal ["human_tag"], wb_json.fetch("skipped")
+
+    # Idempotent replay returns 200
+    wb_replay = @http.post("https://core.invalid/core/v1/posts/#{post_id}/tags/additive",
+      "HTTP_AUTHORIZATION" => "Bearer #{write_token}",
+      "CONTENT_TYPE" => "application/json",
+      input: JSON.generate({
+        idempotency_key: "wb-001",
+        expected_tag_digest: initial_digest,
+        add_tags: ["ai_tag", "human_tag"]
+      }))
+    assert_equal 200, wb_replay.status
+    assert_equal wb_json.fetch("tag_digest"), JSON.parse(wb_replay.body).fetch("tag_digest")
+
+    # Deleted post returns 404 on /original
+    Post.where(id: post_id).update_all(status: "deleted")
+    assert_equal 404, @http.get("https://core.invalid/core/v1/posts/#{post_id}/original",
+      "HTTP_AUTHORIZATION" => "Bearer #{read_token}").status
+  end
+
+  private
+
+  def api_token(scope)
+    now = Time.now.to_i
+    JWT.encode({
+      "iss" => @issuer, "sub" => "media-sub", "aud" => "core-api",
+      "iat" => now, "exp" => now + 120, "jti" => SecureRandom.uuid,
+      "client_id" => "frontend-gateway", "scope" => "openid #{scope}"
+    }, @key, "RS256", kid: "media-kid", typ: "at+jwt")
+  end
+
+  def multipart_body(boundary, bytes, tags:, rating:)
+    parts = []
+    parts << "--#{boundary}\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\n#{tags}\r\n"
+    parts << "--#{boundary}\r\nContent-Disposition: form-data; name=\"rating\"\r\n\r\n#{rating}\r\n"
+    parts << "--#{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.png\"\r\nContent-Type: image/png\r\n\r\n"
+    parts.join.b + bytes.b + "\r\n--#{boundary}--\r\n".b
+  end
+
+  def worker_reply(role, request)
+    @calls << role
+    length = request.unpack1("N")
+    header = JSON.parse(request.byteslice(4, length))
+    header.merge!("status" => "ok", "at" => Time.now.to_i)
+    if role == "decode"
+      header.merge!("width" => 20, "height" => 30, "frames" => 1, "preview" => Base64.strict_encode64(JPEG),
+        "preview_sha256" => Digest::SHA256.hexdigest(JPEG))
+    end
+    header
+  end
+end

@@ -3,9 +3,19 @@
 set -eu
 
 render() {
+  db_mode=${CORE_DB_MODE:-managed}
+  if [ "$db_mode" = external ]; then
+    db_wants=""
+    db_after=""
+    db_net=""
+  else
+    db_wants="Wants=$instance-db.service"
+    db_after="After=$instance-db.service"
+    db_net="Network=$instance-db.network"
+  fi
   sed -e "s|@INSTANCE@|$instance|g" \
     -e "s|@CORE_IMAGE_DIGEST@|$CORE_IMAGE|g" \
-    -e "s|@POSTGRES_IMAGE_DIGEST@|$POSTGRES_IMAGE|g" \
+    -e "s|@POSTGRES_IMAGE_DIGEST@|${POSTGRES_IMAGE:-}|g" \
     -e "s|@CORE_NONSECRET_CONFIG@|$config|g" \
     -e "s|@CORE_TMPFS_MATERIAL@|$runtime/app|g" \
     -e "s|@CORE_DB_TMPFS_MATERIAL@|$runtime/db|g" \
@@ -13,6 +23,9 @@ render() {
     -e "s|@CORE_DB_STORAGE@|$storage|g" \
     -e "s|@CORE_DB_CONFIG@|$destination/db-config|g" \
     -e "s|@CORE_PORT@|$port|g" \
+    -e "s|@CORE_DB_UNIT_WANTS@|$db_wants|g" \
+    -e "s|@CORE_DB_UNIT_AFTER@|$db_after|g" \
+    -e "s|@CORE_DB_NETWORK@|$db_net|g" \
     -e "s|@CORE_PLATFORM_NETWORK@|${platform:+Network=$platform}|g" \
     -e "s|@INGESTION_WORKER_DIGEST@|${CORE_INGESTION_WORKER_IMAGE:-}|g" \
     -e "s|@CLAMAV_IMAGE_DIGEST@|${CORE_CLAMD_IMAGE:-}|g" \
@@ -27,16 +40,18 @@ render() {
 
 render_quadlets() {
   output=$1
+  db_mode=${CORE_DB_MODE:-managed}
   mkdir -p "$output/db-config"
-  cp deploy/core/postgresql.conf.example "$output/db-config/postgresql.conf"
-  cp deploy/core/pg_hba.conf.example "$output/db-config/pg_hba.conf"
-  render deploy/core/core-db.network > "$output/$instance-db.network"
-  if [ "$storage" = "$instance-db.volume" ]; then
-    render deploy/core/core-db.volume > "$output/$instance-db.volume"
+  if [ "$db_mode" != external ]; then
+    cp deploy/core/postgresql.conf.example "$output/db-config/postgresql.conf"
+    cp deploy/core/pg_hba.conf.example "$output/db-config/pg_hba.conf"
+    render deploy/core/core-db.network > "$output/$instance-db.network"
+    if [ "$storage" = "$instance-db.volume" ]; then
+      render deploy/core/core-db.volume > "$output/$instance-db.volume"
+    fi
+    render deploy/core/core-db.container.in > "$output/$instance-db.container"
   fi
-  for unit in app db; do
-    render "deploy/core/core-$unit.container.in" > "$output/$instance-$unit.container"
-  done
+  render deploy/core/core-app.container.in > "$output/$instance-app.container"
   if [ "$ingestion" = 1 ]; then
     cp deploy/core/ingestion/clamd.conf "$output/db-config/"
     for worker in clamd scan decode; do
@@ -53,7 +68,11 @@ render_quadlets() {
 
 validate_quadlets() {
   directory=$1
-  set -- "$instance-app.service" "$instance-db.service"
+  db_mode=${CORE_DB_MODE:-managed}
+  set -- "$instance-app.service"
+  if [ "$db_mode" != external ]; then
+    set -- "$@" "$instance-db.service"
+  fi
   if [ "$ingestion" = 1 ]; then
     set -- "$@" "$instance-clamd.service" "$instance-scan.service" "$instance-decode.service"
   fi

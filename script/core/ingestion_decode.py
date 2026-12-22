@@ -5,6 +5,7 @@ import ctypes
 import hashlib
 import io
 import json
+import os
 import resource
 import sys
 import warnings
@@ -14,7 +15,7 @@ from PIL import Image, ImageFile
 
 def sandbox():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_AS, (384 << 20, 384 << 20))
+    resource.setrlimit(resource.RLIMIT_AS, (512 << 20, 512 << 20))
     resource.setrlimit(resource.RLIMIT_CPU, (3, 3))
     resource.setrlimit(resource.RLIMIT_FSIZE, (351000, 351000))
     Image.MAX_IMAGE_PIXELS = 16_000_000
@@ -85,10 +86,11 @@ def decode(data):
 
 
 if __name__ == "__main__":
+    max_bytes = min(max(int(os.environ.get("CORE_MAX_UPLOAD_BYTES", "16777216")), 1048576), 67108864)
     sandbox()
     try:
-        body = sys.stdin.buffer.read(1048577)
-        if not 0 < len(body) <= 1048576:
+        body = sys.stdin.buffer.read(max_bytes + 1)
+        if not 0 < len(body) <= max_bytes:
             raise ValueError
         print(json.dumps(decode(body), separators=(",", ":")))
     except (ValueError, OSError, SyntaxError, Image.DecompressionBombError, Image.DecompressionBombWarning):

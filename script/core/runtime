@@ -28,16 +28,29 @@ bundle exec ruby -r uri -e '
     modes == ["verify-full"] && certs.one? && certs.first.start_with?("/run/core/") &&
     File.readable?(certs.first)
   if ARGV.first == "--validate" || ENV["CORE_RUNTIME_STRICT"] == "1"
+    db_mode = ENV.fetch("CORE_DB_MODE", "managed")
+    abort "CORE_DB_MODE must be managed or external" unless %w[managed external].include?(db_mode)
     files = %w[sslcert sslkey].map { |option| options.select { |key, _| key == option }.map(&:last) }
-    abort "Expected core-db with a dedicated database client certificate and key" unless
-      config.host == "core-db" && config.user == "core_runtime" && !config.password &&
-      (config.port.nil? || config.port == 5432) && config.path.match?(%r{\A/[a-zA-Z0-9_-]+\z}) &&
-      files.all? { |paths| paths.one? && paths.first.match?(%r{\A/run/core/[a-zA-Z0-9_.-]+\z}) &&
-        File.file?(paths.first) && File.readable?(paths.first) } &&
-      certs.first.match?(%r{\A/run/core/[a-zA-Z0-9_.-]+\z}) &&
+    has_client_cert = files.all? { |paths| paths.one? && paths.first.match?(%r{\A/run/core/[a-zA-Z0-9_.-]+\z}) &&
+      File.file?(paths.first) && File.readable?(paths.first) }
+    abort "Invalid sslrootcert path" unless certs.first.match?(%r{\A/run/core/[a-zA-Z0-9_.-]+\z})
+    abort "Unsupported PostgreSQL URL option" unless
       options.all? { |key, _| %w[sslmode sslcert sslkey sslrootcert connect_timeout].include?(key) }
-    key_mode = File.stat(files.last.first).mode & 0777
-    abort "Restrict permissions on the PostgreSQL client key to 0400 or 0600" unless [0400, 0600].include?(key_mode)
+    if db_mode == "managed"
+      abort "Expected core-db with a dedicated database client certificate and key" unless
+        config.host == "core-db" && config.user == "core_runtime" && !config.password &&
+        (config.port.nil? || config.port == 5432) && config.path.match?(%r{\A/[a-zA-Z0-9_-]+\z}) &&
+        has_client_cert
+    else
+      abort "Expected external PostgreSQL host with verified TLS and cert or password auth" unless
+        config.host.match?(/\A[a-zA-Z0-9._-]+\z/) && config.user.to_s.match?(/\A[a-zA-Z0-9_-]+\z/) &&
+        (config.port.nil? || (1..65535).cover?(config.port)) && config.path.match?(%r{\A/[a-zA-Z0-9_-]+\z}) &&
+        (has_client_cert || (config.password && !config.password.empty?))
+    end
+    if has_client_cert
+      key_mode = File.stat(files.last.first).mode & 0777
+      abort "Restrict permissions on the PostgreSQL client key to 0400 or 0600" unless [0400, 0600].include?(key_mode)
+    end
     abort "Core session key is too short" if ENV.fetch("SECRET_KEY_BASE").bytesize < 64
   end
 ' -- "$@"

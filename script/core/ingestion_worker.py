@@ -58,14 +58,17 @@ def scan(data):
     raise ValueError
 
 
+MAX_UPLOAD_BYTES = min(max(int(os.environ.get("CORE_MAX_UPLOAD_BYTES", "16777216")), 1048576), 67108864)
+
+
 def decode(data):
     # No inherited TLS/clamd descriptors, environment or executable input.
     # A memory-only output file is bounded by the child's hard file limit.
     with os.fdopen(os.memfd_create("preview"), "w+b") as out:
         child = subprocess.run(
             [sys.executable, "-I", "-B", os.path.join(os.path.dirname(__file__), "ingestion_decode.py")],
-            env={}, input=data, stdout=out, stderr=subprocess.DEVNULL,
-            close_fds=True, timeout=5, check=False,
+            env={"CORE_MAX_UPLOAD_BYTES": str(MAX_UPLOAD_BYTES)}, input=data, stdout=out, stderr=subprocess.DEVNULL,
+            close_fds=True, timeout=10, check=False,
         )
         if child.returncode == 2:
             return None
@@ -99,7 +102,7 @@ def handle(stream, role):
     meta = json.loads(exact(stream, length))
     if not isinstance(meta, dict) or set(meta) != {"role", "size", "format", "id", "nonce", "sha256"}:
         raise ValueError
-    if meta["role"] != role or type(meta["size"]) is not int or not 0 < meta["size"] <= 1048576:
+    if meta["role"] != role or type(meta["size"]) is not int or not 0 < meta["size"] <= MAX_UPLOAD_BYTES:
         raise ValueError
     if not re.fullmatch(r"[a-f0-9-]{36}", meta["id"]) or not re.fullmatch(r"[a-f0-9]{32}", meta["nonce"]):
         raise ValueError
@@ -141,9 +144,9 @@ def main(role):
             while True:
                 client, _ = server.accept()
                 with client:
-                    client.settimeout(6)
+                    client.settimeout(15)
                     try:
-                        signal.alarm(7)
+                        signal.alarm(18)
                         with context.wrap_socket(client, server_side=True) as stream:
                             if ("DNS", "rails.core.internal") not in stream.getpeercert().get("subjectAltName", ()):
                                 continue

@@ -67,6 +67,9 @@ class CoreExecutionAcceptance < Minitest::Test
     assert_equal 32, document.fetch("effective_bindings").first.fetch("effective_parameters").fetch("max_output_tokens")
     assert_equal 0.5, document.fetch("effective_bindings").first.fetch("effective_parameters").fetch("temperature")
     assert_includes response.body, "security:fixture"
+    conn_rev = document.fetch("revisions").find { |r| r.fetch("kind") == "connection" }
+    assert_equal 1, conn_rev.fetch("credential_version")
+    assert_equal 1, conn_rev.fetch("settings").fetch("credential_version")
     assert_equal 409, redeem(grant).status
     second = JSON.parse(redeem(signed("jti" => "replacement")).body)
     assert_equal document.fetch("snapshot_id"), second.fetch("snapshot_id")
@@ -75,12 +78,17 @@ class CoreExecutionAcceptance < Minitest::Test
     assert_equal 200, ordinary.status
     refute_includes ordinary.body, "security:fixture"
     refute_includes ordinary.body, "https://example.invalid"
+    refute_includes ordinary.body, "credential_version"
   end
 
   def test_execution_rejects_wrong_scope_audience_client_resource_and_actor
     assert_equal 401, redeem(signed("aud" => "core-api")).status
     assert_equal 401, redeem(signed("scope" => "core.registry.use")).status
     assert_equal 401, redeem(signed("client_id" => "gateway")).status
+    assert_equal 401, redeem(signed("act" => { "sub" => "spiffe://security.example.internal/workload/other" })).status
+    assert_equal 401, redeem(signed("act" => nil)).status
+    assert_equal 401, redeem(signed("acr" => "aal1")).status
+    assert_equal 401, redeem(signed({}, { "x5c" => ["Zm9v"] })).status
     assert_equal 404, redeem(signed("core_revision_id" => @revision.id + 1)).status
     assert_equal 404, redeem(signed("sub" => "other")).status
     assert_equal 0, Core::ExecutionRedemption.count
@@ -88,15 +96,43 @@ class CoreExecutionAcceptance < Minitest::Test
     assert_equal 503, redeem(signed).status
   end
 
+  def test_execution_peer_san_enforcement
+    ENV["CORE_EXECUTION_REQUIRE_PEER_SAN"] = "1"
+    assert_equal 401, redeem(signed("jti" => "no-cert")).status
+
+    key = OpenSSL::PKey::RSA.generate(2048)
+    cert = OpenSSL::X509::Certificate.new
+    cert.version = 2
+    cert.serial = 1
+    cert.subject = OpenSSL::X509::Name.parse("/CN=backend")
+    cert.issuer = cert.subject
+    cert.public_key = key.public_key
+    cert.not_before = Time.now - 60
+    cert.not_after = Time.now + 3600
+    ef = OpenSSL::X509::ExtensionFactory.new
+    ef.subject_certificate = cert
+    ef.issuer_certificate = cert
+    cert.add_extension(ef.create_extension("subjectAltName", "URI:spiffe://security.example.internal/workload/backend"))
+    cert.sign(key, OpenSSL::Digest::SHA256.new)
+
+    ok = @http.post("https://core.invalid/core/v1/execution-snapshot",
+      "HTTP_AUTHORIZATION" => "Bearer #{signed("jti" => "with-cert")}",
+      "puma.peercert" => cert)
+    assert_equal 200, ok.status
+  ensure
+    ENV.delete("CORE_EXECUTION_REQUIRE_PEER_SAN")
+  end
+
   private
 
-  def signed(overrides = {})
+  def signed(overrides = {}, header_overrides = {})
     now = Time.now.to_i
-    JWT.encode({ "iss" => @issuer, "sub" => "owner", "aud" => "core-execution", "iat" => now,
+    payload = { "iss" => @issuer, "sub" => "owner", "aud" => "core-execution", "iat" => now,
       "exp" => now + 45, "jti" => "grant-fixture", "client_id" => "backend-fixture",
       "scope" => "core.registry.execute", "core_resource_id" => @strategy.id,
-      "core_revision_id" => @revision.id, "core_job_id" => "job:123" }.merge(overrides),
-      @key, "RS256", kid: "synthetic", typ: "at+jwt")
+      "core_revision_id" => @revision.id, "core_job_id" => "job:123",
+      "acr" => "aal2", "act" => { "sub" => "spiffe://security.example.internal/workload/backend" } }.merge(overrides)
+    JWT.encode(payload, @key, "RS256", { kid: "synthetic", typ: "at+jwt" }.merge(header_overrides))
   end
 
   def redeem(token)
