@@ -5,27 +5,35 @@ module Core
     class Forbidden < StandardError; end
     class Conflict < StandardError; end
     class Limited < StandardError; end
+    class TooLarge < IngestionWorkers::Rejected; end
     Rejected = IngestionWorkers::Rejected
     Unavailable = IngestionGate::Unavailable
-    FAILURE_CODES = { Rejected => "rejected", Conflict => "conflict", Forbidden => "forbidden",
+    FAILURE_CODES = { Rejected => "rejected", TooLarge => "rejected", Conflict => "conflict", Forbidden => "forbidden",
       Limited => "limit", Unavailable => "unavailable" }.freeze
     RATINGS = { "safe" => "s", "questionable" => "q", "explicit" => "e", "s" => "s", "q" => "q", "e" => "e" }.freeze
 
-    def initialize(user:, token:, ip:)
+    def initialize(user:, token: nil, bearer_claims: nil, ip:)
       @user_id = user.id
       @token = token
+      @bearer_claims = bearer_claims
       @ip = ip
     end
 
     def call(file:, tags:, rating:, key: nil, md5: nil)
+      operation, = call_with_replay(file: file, tags: tags, rating: rating, key: key, md5: md5)
+      operation
+    end
+
+    def call_with_replay(file:, tags:, rating:, key: nil, md5: nil)
       raise Unavailable unless IngestionGate.available?
-      raise Rejected unless file.is_a?(ActionDispatch::Http::UploadedFile) &&
-        file.size.between?(1, IngestionWorkers::MAX_BYTES)
+      max_bytes = IngestionWorkers.max_bytes
+      raise Rejected unless file.is_a?(ActionDispatch::Http::UploadedFile) && file.size >= 1
+      raise TooLarge if file.size > max_bytes
       file.rewind
       bytes = +"".b
       hasher = Digest::SHA256.new
       while (chunk = file.read(64.kilobytes))
-        raise Rejected if bytes.bytesize + chunk.bytesize > IngestionWorkers::MAX_BYTES
+        raise TooLarge if bytes.bytesize + chunk.bytesize > max_bytes
 
         hasher.update(chunk)
         bytes << chunk
@@ -40,16 +48,16 @@ module Core
         tags: plain_tags(tags), rating: RATINGS.fetch(rating.downcase) }
       request_key = Digest::SHA256.hexdigest(key ? "key:#{key}" : "sha256:#{sha}")
       operation = admit!(request_key, attributes, bytes)
-      return operation if operation.post_id
+      return [operation, true] if operation.post_id
 
       # No row lock or transaction across scanner/decoder I/O. Retrying
       # after a timeout always verifies the persisted bytes from scratch.
       operation.reload
       result = IngestionWorkers.new.verify!(operation)
-      publish!(operation, result)
-    rescue Rejected, Conflict, Forbidden, Limited, Unavailable => error
+      [publish!(operation, result), false]
+    rescue TooLarge, Rejected, Conflict, Forbidden, Limited, Unavailable => error
       Ingestion.staged.where(id: operation.id).delete_all if operation && !error.is_a?(Unavailable)
-      record_failure(FAILURE_CODES.fetch(error.class))
+      record_failure(FAILURE_CODES.fetch(error.class, "rejected"))
       raise
     rescue ActiveRecord::RecordNotFound
       record_failure("unavailable")
@@ -77,8 +85,12 @@ module Core
       user = User.lock.find_by(id: @user_id)
       raise Forbidden unless user&.is_member_or_higher? &&
         Account.lock.find_by(user_id: @user_id, state: "active")
-      session = Session.for_token(@token).lock.find_by(user_id: @user_id)
-      raise Forbidden unless session && session.expires_at > Time.current && session.idle_until > Time.current
+      if @bearer_claims
+        raise Forbidden unless Identity.verified(@bearer_claims).exists? && Identity.user_for(@bearer_claims)&.id == @user_id
+      else
+        session = Session.for_token(@token).lock.find_by(user_id: @user_id)
+        raise Forbidden unless session && session.expires_at > Time.current && session.idle_until > Time.current
+      end
       raise Forbidden if IpBans.where("? <<= ip_addr", @ip).where("expires_at IS NULL OR expires_at > ?", Time.current).exists?
       user
     end

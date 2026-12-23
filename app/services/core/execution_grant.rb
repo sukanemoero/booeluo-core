@@ -12,15 +12,48 @@ module Core
         ENV["CORE_OIDC_EXECUTION_CLIENTS"].present?
     end
 
-    def self.redeem!(token)
+    DEFAULT_ALLOWED_ACT_SUBS = ["spiffe://security.example.internal/workload/backend"].freeze
+
+    def self.allowed_act_subs
+      configured = ENV["CORE_EXECUTION_ALLOWED_ACT_SUBS"].to_s.split
+      configured.empty? ? DEFAULT_ALLOWED_ACT_SUBS : configured
+    end
+
+    def self.require_peer_san?
+      return ENV["CORE_EXECUTION_REQUIRE_PEER_SAN"] == "1" if ENV.key?("CORE_EXECUTION_REQUIRE_PEER_SAN")
+
+      ENV["CORE_RUNTIME_STRICT"] == "1"
+    end
+
+    def self.peer_uri_sans(cert)
+      return [] unless cert.is_a?(OpenSSL::X509::Certificate)
+
+      ext = cert.extensions.find { |e| e.oid == "subjectAltName" }
+      return [] unless ext
+
+      ext.value.split(",").map(&:strip).filter_map do |entry|
+        entry.delete_prefix("URI:") if entry.start_with?("URI:")
+      end
+    end
+
+    def self.redeem!(token, peer_cert: nil)
       raise Unavailable unless configured?
 
       claims = Oidc.new.execution_token(token, scope: SCOPE)
       resource_id, revision_id, job_id = claims.values_at("core_resource_id", "core_revision_id", "core_job_id")
+      act_sub = claims["act"].is_a?(Hash) ? claims["act"]["sub"] : nil
+      allowed_subs = allowed_act_subs
       unless [resource_id, revision_id].all? { |id| id.is_a?(Integer) && id.between?(1, 2**63 - 1) } &&
           job_id.is_a?(String) && job_id.match?(/\A[a-zA-Z0-9_.:-]{1,128}\z/) &&
+          act_sub.is_a?(String) && allowed_subs.include?(act_sub) &&
+          (ENV["CORE_EXECUTION_REQUIRE_AAL2"] == "0" || claims["acr"] == "aal2") &&
           (1..LIFETIME).cover?(claims.fetch("exp") - claims.fetch("iat"))
         raise Oidc::Error, "invalid execution grant"
+      end
+
+      if require_peer_san?
+        sans = peer_uri_sans(peer_cert)
+        raise Oidc::Error, "missing or mismatched peer SPIFFE SAN" unless sans.length == 1 && allowed_subs.include?(sans.first) && sans.first == act_sub
       end
 
       actor = Identity.user_for(claims)
@@ -49,9 +82,15 @@ module Core
     def self.execution_payload(graph, job_id)
       root = graph.first
       revisions = graph.uniq(&:id).sort_by(&:id).map do |revision|
-        settings = RegistryConfig.validate!(revision.kind, revision.settings)
-        { id: revision.id, resource_id: revision.resource_id, kind: revision.kind,
+        settings = RegistryConfig.validate!(revision.kind, revision.settings).dup
+        entry = { id: revision.id, resource_id: revision.resource_id, kind: revision.kind,
           settings: settings, dependency_id: revision.dependency_id, bindings: Snapshot.bindings(revision) }
+        if revision.kind == "connection"
+          cred_ver = (settings["credential_version"] || revision.try(:credential_version) || 1).to_i
+          settings["credential_version"] = cred_ver
+          entry[:credential_version] = cred_ver
+        end
+        entry
       end
       profile = revisions.find { |revision| revision.fetch(:id) == root.dependency_id }
       by_id = revisions.index_by { |revision| revision.fetch(:id) }

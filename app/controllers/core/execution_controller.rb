@@ -22,7 +22,8 @@ module Core
       authorization = request.authorization
       raise Oidc::Error unless authorization&.match?(/\ABearer [^ ]{1,8192}\z/)
 
-      render json: ExecutionGrant.redeem!(authorization.delete_prefix("Bearer "))
+      peer_cert = request.env["puma.peercert"]
+      render json: ExecutionGrant.redeem!(authorization.delete_prefix("Bearer "), peer_cert: peer_cert)
     end
 
     private

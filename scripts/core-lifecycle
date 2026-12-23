@@ -58,7 +58,9 @@ runtime=${CORE_RUNTIME_DIR:-$XDG_RUNTIME_DIR/$instance}
 config=${CORE_CONFIG:-$config_home/$instance/core.env}
 port=${CORE_PORT:-8443}
 platform=${CORE_PLATFORM_NETWORK:-}
+db_mode=${CORE_DB_MODE:-managed}
 ingestion=${CORE_INGESTION:-0}
+CORE_CLAMD_IMAGE=${CORE_CLAMD_IMAGE:-docker.io/clamav/clamav@sha256:ca5bf3e02432df21b3896d62117c6fe1458bc40a509bed8ef82c6e308a2144c4}
 probe=${CORE_PROBE_DIR:-$runtime/probe}
 wait_seconds=${CORE_READY_TIMEOUT:-90}
 storage=${CORE_DB_STORAGE:-$data/postgres}
@@ -154,11 +156,14 @@ load_config() {
   host=$(awk -F= '
     /^[[:space:]]*(#|$)/ { next }
     !/^[A-Z_]+=[!-~]+$/ || /[\047"\\`$]/ { exit 1 }
-    $1 !~ /^(CORE_PUBLIC_HOST|CORE_DIRECT_INGESTION|CORE_OIDC_(ISSUER|AUTHORIZATION_URL|TOKEN_URL|JWKS_URL|CLIENT_ID|REDIRECT_URI|API_AUDIENCE|API_CLIENTS|EXECUTION_AUDIENCE|EXECUTION_CLIENTS))$/ { exit 1 }
+    $1 !~ /^(CORE_PUBLIC_HOST|CORE_DB_MODE|CORE_DIRECT_INGESTION|CORE_MAX_UPLOAD_BYTES|CORE_EXECUTION_ALLOWED_ACT_SUBS|CORE_EXECUTION_REQUIRE_PEER_SAN|CORE_OIDC_(ISSUER|AUTHORIZATION_URL|TOKEN_URL|JWKS_URL|CLIENT_ID|REDIRECT_URI|API_AUDIENCE|API_CLIENTS|EXECUTION_AUDIENCE|EXECUTION_CLIENTS))$/ { exit 1 }
     seen[$1]++ { exit 1 }
     $1 == "CORE_PUBLIC_HOST" && $2 ~ /^[a-zA-Z0-9][a-zA-Z0-9.-]*$/ && NF == 2 { print $2; found = 1 }
+    $1 == "CORE_DB_MODE" && $2 !~ /^(managed|external)$/ { exit 1 }
     $1 ~ /^CORE_OIDC_(ISSUER|AUTHORIZATION_URL|TOKEN_URL|JWKS_URL|REDIRECT_URI)$/ && $0 !~ /^[A-Z_]+=https:\/\/[a-zA-Z0-9][a-zA-Z0-9.:-]*(\/[^?#@]*)?$/ { exit 1 }
     $1 == "CORE_DIRECT_INGESTION" && $2 !~ /^[01]$/ { exit 1 }
+    $1 == "CORE_EXECUTION_REQUIRE_PEER_SAN" && $2 !~ /^[01]$/ { exit 1 }
+    $1 == "CORE_MAX_UPLOAD_BYTES" && $2 !~ /^[1-9][0-9]{6,7}$/ { exit 1 }
     END { if (!found) exit 1 }
   ' "$config") || fail "Invalid non-secret Core environment file: $config"
   case "$port" in ''|*[!0-9]*|0*|??????*) fail "Invalid CORE_PORT." ;; esac
@@ -174,28 +179,39 @@ preflight() {
   case "$wait_seconds" in ''|*[!0-9]*|0*|????*) fail "Invalid CORE_READY_TIMEOUT." ;; esac
   [ "$wait_seconds" -le 600 ] || fail "CORE_READY_TIMEOUT must be 1–600 seconds."
   [ -d "$data/media" ] || fail "Provision the Core media directory: $data/media"
-  case "$storage" in
-    "$instance-db.volume")
-      "$podman" volume exists "$instance-postgres" ||
-        fail "Provision the configured PostgreSQL volume first: $instance-postgres"
-      db_mount="$instance-postgres"
-      ;;
-    *)
-      path "$storage" CORE_DB_STORAGE
-      storage=$(realpath -e "$storage") || fail "Missing PostgreSQL storage directory."
-      path "$storage" CORE_DB_STORAGE
-      for other in "$unit_root"/booeluo-core*/booeluo-core*-db.container; do
-        [ -f "$other" ] && [ "$other" != "$destination/$instance-db.container" ] || continue
-        if grep -Fxq -- "Volume=$storage:/var/lib/postgresql:z" "$other"; then
-          fail "PostgreSQL storage is already assigned to another installed instance."
-        fi
-      done
-      nonempty "$storage/18/docker/PG_VERSION"
-      [ "$(cat "$storage/18/docker/PG_VERSION")" = 18 ] ||
-        fail "Core requires an initialized PostgreSQL 18 cluster."
-      db_mount="$storage"
-      ;;
+  configured_db_mode=$(sed -n 's/^CORE_DB_MODE=//p' "$config")
+  if [ -n "$configured_db_mode" ]; then
+    db_mode=$configured_db_mode
+  fi
+  CORE_DB_MODE=$db_mode
+  case "$db_mode" in
+    managed|external) ;;
+    *) fail "CORE_DB_MODE must be managed or external." ;;
   esac
+  if [ "$db_mode" = managed ]; then
+    case "$storage" in
+      "$instance-db.volume")
+        "$podman" volume exists "$instance-postgres" ||
+          fail "Provision the configured PostgreSQL volume first: $instance-postgres"
+        db_mount="$instance-postgres"
+        ;;
+      *)
+        path "$storage" CORE_DB_STORAGE
+        storage=$(realpath -e "$storage") || fail "Missing PostgreSQL storage directory."
+        path "$storage" CORE_DB_STORAGE
+        for other in "$unit_root"/booeluo-core*/booeluo-core*-db.container; do
+          [ -f "$other" ] && [ "$other" != "$destination/$instance-db.container" ] || continue
+          if grep -Fxq -- "Volume=$storage:/var/lib/postgresql:z" "$other"; then
+            fail "PostgreSQL storage is already assigned to another installed instance."
+          fi
+        done
+        nonempty "$storage/18/docker/PG_VERSION"
+        [ "$(cat "$storage/18/docker/PG_VERSION")" = 18 ] ||
+          fail "Core requires an initialized PostgreSQL 18 cluster."
+        db_mount="$storage"
+        ;;
+    esac
+  fi
 
   for directory in "$runtime" "$probe"; do
     [ -d "$directory" ] && [ "$(stat -f -c %T "$directory")" = tmpfs ] ||
@@ -205,7 +221,9 @@ preflight() {
   private_key "$runtime/app/core_session_key"
   private_key "$runtime/app/core_database_url"
   tls_material "$runtime/app/core_tls_cert" "$runtime/app/core_tls_key" "$runtime/app/core_tls_ca"
-  tls_material "$runtime/db/db.pem" "$runtime/db/db-key.pem" "$runtime/db/client-ca.pem"
+  if [ "$db_mode" = managed ]; then
+    tls_material "$runtime/db/db.pem" "$runtime/db/db-key.pem" "$runtime/db/client-ca.pem"
+  fi
   tls_material "$probe/client.pem" "$probe/client-key.pem" "$probe/server-ca.pem"
   openssl verify -purpose sslserver -verify_hostname "$host" -CAfile "$probe/server-ca.pem" \
     "$runtime/app/core_tls_cert" >/dev/null 2>&1 &&
@@ -254,23 +272,25 @@ preflight() {
 
   CORE_IMAGE=${CORE_IMAGE:-localhost/booeluo/core:local}
   local_image "$CORE_IMAGE" CORE_IMAGE
-  local_image "${POSTGRES_IMAGE:-}" POSTGRES_IMAGE
-  # Resolve local runtime images to immutable IDs before publishing units. Tags
-  # may be rebuilt by a concurrent build without changing an installed instance.
   CORE_IMAGE=$("$podman" image inspect --format '{{.Id}}' "$CORE_IMAGE")
-  POSTGRES_IMAGE=$("$podman" image inspect --format '{{.Id}}' "$POSTGRES_IMAGE")
+  if [ "$db_mode" = managed ]; then
+    local_image "${POSTGRES_IMAGE:-}" POSTGRES_IMAGE
+    POSTGRES_IMAGE=$("$podman" image inspect --format '{{.Id}}' "$POSTGRES_IMAGE")
+  fi
   if [ "$ingestion" = 1 ]; then
     CORE_INGESTION_WORKER_IMAGE=$("$podman" image inspect --format '{{.Id}}' "$CORE_INGESTION_WORKER_IMAGE")
     CORE_CLAMD_IMAGE=$("$podman" image inspect --format '{{.Id}}' "$CORE_CLAMD_IMAGE")
   fi
 
-  "$podman" run --rm --pull=never --network=none --image-volume=ignore --read-only \
-    --cap-drop=all --security-opt=no-new-privileges --userns=keep-id:uid=999,gid=999 \
-    --user 999:999 --volume "$db_mount:/pg:ro,z" --entrypoint sh "$POSTGRES_IMAGE" \
-    -ec '
-      case "$(postgres --version)" in "postgres (PostgreSQL) 18."*) ;; *) exit 1 ;; esac
-      test "$(cat /pg/18/docker/PG_VERSION)" = 18
-    ' >/dev/null || fail "Expected a PostgreSQL 18 image and data readable by its mapped user."
+  if [ "$db_mode" = managed ]; then
+    "$podman" run --rm --pull=never --network=none --image-volume=ignore --read-only \
+      --cap-drop=all --security-opt=no-new-privileges --userns=keep-id:uid=999,gid=999 \
+      --user 999:999 --volume "$db_mount:/pg:ro,z" --entrypoint sh "$POSTGRES_IMAGE" \
+      -ec '
+        case "$(postgres --version)" in "postgres (PostgreSQL) 18."*) ;; *) exit 1 ;; esac
+        test "$(cat /pg/18/docker/PG_VERSION)" = 18
+      ' >/dev/null || fail "Expected a PostgreSQL 18 image and data readable by its mapped user."
+  fi
 
   "$podman" run --rm --pull=never --network=none --image-volume=ignore --read-only \
     --cap-drop=all --security-opt=no-new-privileges --userns=keep-id:uid=1000,gid=1000 \
@@ -298,8 +318,12 @@ report() {
   else
     echo "liveness: unavailable"
   fi
+  db_ready=true
+  if [ -f "$destination/$instance-db.container" ]; then
+    systemctl --user is-active --quiet "$instance-db.service" || db_ready=false
+  fi
   if systemctl --user is-active --quiet "$instance-app.service" &&
-    systemctl --user is-active --quiet "$instance-db.service" &&
+    [ "$db_ready" = true ] &&
     probe_url /core/v1/readiness 2 >/dev/null; then
     echo "readiness: ready"
   else
@@ -365,9 +389,11 @@ case "$command" in
     validate_quadlets "$stage" || fail "Quadlet validation failed."
     if managed; then
       if [ "$command" = restart ]; then
-        old_storage=$(sed -n 's|^Volume=\(.*\):/var/lib/postgresql:z$|\1|p' "$destination/$instance-db.container")
-        [ "$old_storage" = "$storage" ] ||
-          fail "Refusing to change PostgreSQL storage for an existing instance."
+        if [ -f "$destination/$instance-db.container" ] && [ "$db_mode" = managed ]; then
+          old_storage=$(sed -n 's|^Volume=\(.*\):/var/lib/postgresql:z$|\1|p' "$destination/$instance-db.container")
+          [ "$old_storage" = "$storage" ] ||
+            fail "Refusing to change PostgreSQL storage for an existing instance."
+        fi
         stop_units
       elif ! diff -qr "$stage" "$destination" >/dev/null; then
         fail "Quadlets changed; use make restart to apply the new configuration."
@@ -382,11 +408,19 @@ case "$command" in
     owned_units
     [ "$(systemctl --user show -p SourcePath --value "$instance-app.service")" = "$(readlink "$destination")/$instance-app.container" ] ||
       fail "Systemd did not load the generated Core Quadlets."
-    systemctl --user start --no-block "$instance-db.service" "$instance-app.service"
+    if [ "$db_mode" = managed ]; then
+      systemctl --user start --no-block "$instance-db.service" "$instance-app.service"
+    else
+      systemctl --user start --no-block "$instance-app.service"
+    fi
     deadline=$(( $(date +%s) + wait_seconds ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
+      db_ok=true
+      if [ "$db_mode" = managed ]; then
+        systemctl --user is-active --quiet "$instance-db.service" || db_ok=false
+      fi
       if systemctl --user is-active --quiet "$instance-app.service" &&
-        systemctl --user is-active --quiet "$instance-db.service" &&
+        [ "$db_ok" = true ] &&
         probe_url /core/v1/readiness 2 >/dev/null; then
         report
         exit "$?"

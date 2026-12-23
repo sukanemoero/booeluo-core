@@ -3,8 +3,8 @@ DefaultDependencies=false
 
 [Unit]
 Description=Booeluo Core Rails
-Wants=@INSTANCE@-db.service
-After=@INSTANCE@-db.service
+@CORE_DB_UNIT_WANTS@
+@CORE_DB_UNIT_AFTER@
 
 [Container]
 GlobalArgs=--remote=false
@@ -15,7 +15,7 @@ Label=io.booeluo.core.instance=@INSTANCE@
 ContainerName=@INSTANCE@-app
 User=1000:1000
 UserNS=keep-id:uid=1000,gid=1000
-Network=@INSTANCE@-db.network
+@CORE_DB_NETWORK@
 @CORE_PLATFORM_NETWORK@
 PublishPort=127.0.0.1:@CORE_PORT@:8443
 Environment=CORE_RUNTIME_STRICT=1

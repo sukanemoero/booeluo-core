@@ -4,7 +4,7 @@ module Core
     PROVIDERS = %w[openai_compatible openrouter groq litellm ollama vllm custom].freeze
     CAPABILITIES = %w[chat embeddings image_generation vision speech_to_text text_to_speech].freeze
     MODALITIES = %w[text image audio video].freeze
-    CONNECTION_FIELDS = %w[provider dialect auth tls_policy_ref connect_timeout_seconds read_timeout_seconds
+    CONNECTION_FIELDS = %w[provider dialect auth tls_policy_ref credential_version connect_timeout_seconds read_timeout_seconds
       max_request_bytes capabilities enabled].freeze
     MODEL_FIELDS = %w[display_name capabilities modalities embedding_dimensions context_window max_output_tokens].freeze
     STRATEGY_FIELDS = %w[max_attempts selection retry_backoff_ms max_concurrency budget_tokens].freeze
@@ -26,6 +26,7 @@ module Core
           value = settings["tls_policy_ref"]
           invalid! unless value.is_a?(String) && value.match?(/\Asecurity:[a-zA-Z0-9_-]{1,96}\z/)
         end
+        optional_integer!(settings, "credential_version", 1..1_000_000)
         optional_choice!(settings, "enabled", [true, false])
         optional_list!(settings, "capabilities", CAPABILITIES)
         optional_integer!(settings, "max_request_bytes", 1024..16_777_216)
@@ -93,7 +94,7 @@ module Core
       case kind
       when "connection"
         # Security policy references and provider credentials only belong in a delegated snapshot.
-        public_fields = ["protocol", *(CONNECTION_FIELDS - %w[tls_policy_ref])]
+        public_fields = ["protocol", *(CONNECTION_FIELDS - %w[tls_policy_ref credential_version])]
         public_fields << "endpoint" if endpoint
         settings.slice(*public_fields).merge("credential_configured" => settings["credential_ref"].present?)
       when "model"

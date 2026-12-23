@@ -108,7 +108,7 @@ module Core
       _, header = JWT.decode(token, nil, false)
       kid = header["kid"]
       unless kid.is_a?(String) && kid.bytesize.between?(1, 128) && header["alg"] == "RS256" &&
-          !header.key?("crit") && !header.key?("jku") && !header.key?("jwk") && !header.key?("x5u") &&
+          !header.key?("crit") && !header.key?("jku") && !header.key?("jwk") && !header.key?("x5u") && !header.key?("x5c") &&
           (type == :access ? %w[at+jwt application/at+jwt].include?(header["typ"]) : [nil, "JWT"].include?(header["typ"]))
         raise Error, "invalid token header"
       end

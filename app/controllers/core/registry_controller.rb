@@ -40,7 +40,8 @@ module Core
             AND to_regclass('core_identity_revocations') IS NOT NULL
         SQL
       end
-      render json: { registry: database, ingestion: false },
+      ingestion_ready = IngestionGate.available? && IngestionWorkers.ready?
+      render json: { registry: database, ingestion: ingestion_ready },
         status: database ? :ok : :service_unavailable
     rescue ActiveRecord::ConnectionNotEstablished, ActiveRecord::StatementInvalid
       problem("database_unavailable", :service_unavailable)
