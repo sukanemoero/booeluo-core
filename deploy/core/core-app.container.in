@@ -23,13 +23,12 @@ EnvironmentFile=@CORE_NONSECRET_CONFIG@
 Volume=@CORE_TMPFS_MATERIAL@:/run/core:ro,z
 Volume=@CORE_MEDIA@:/app/public/data:ro,Z
 ReadOnly=true
-StopTimeout=30
 Tmpfs=/tmp:rw,nosuid,nodev,noexec,size=256m,mode=1777
 Tmpfs=/app/tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777
 Tmpfs=/app/log:rw,nosuid,nodev,noexec,size=32m,mode=1777
 DropCapability=ALL
 NoNewPrivileges=true
-PodmanArgs=--stop-signal=SIGINT --ulimit core=0:0 --pids-limit=128 --memory=768m --cpus=2
+PodmanArgs=--stop-timeout=30 --stop-signal=SIGINT --ulimit core=0:0 --pids-limit=128 --memory=768m --cpus=2
 
 [Service]
 Restart=on-failure
