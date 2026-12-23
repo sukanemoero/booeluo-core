@@ -158,6 +158,41 @@ class CoreMediaV12Acceptance < Minitest::Test
       "HTTP_AUTHORIZATION" => "Bearer #{read_token}").status
   end
 
+  def test_large_upload_between_1mib_and_16mib_persists_and_over_16mib_returns_413
+    ENV["CORE_MAX_UPLOAD_BYTES"] = "16777216"
+    upload_token = api_token("core.uploads.write")
+    read_token = api_token("core.library.read")
+    boundary = "----BooeluoLargeBoundary"
+
+    # 1.5 MiB benign PNG payload persists cleanly in PostgreSQL core_ingestions
+    large_png = (PNG + ("\x00".b * 1_572_864)).b
+    body = multipart_body(boundary, large_png, tags: "large_ok", rating: "safe")
+    res = @http.post("https://core.invalid/core/v1/ingestions",
+      "HTTP_AUTHORIZATION" => "Bearer #{upload_token}",
+      "HTTP_IDEMPOTENCY_KEY" => "ing-large-1500k",
+      "CONTENT_TYPE" => "multipart/form-data; boundary=#{boundary}",
+      input: body)
+    assert_equal 201, res.status, res.body
+    created = JSON.parse(res.body)
+    assert_equal large_png.bytesize, created.fetch("file_size")
+    assert_equal Digest::SHA256.hexdigest(large_png), created.fetch("sha256")
+
+    orig = @http.get("https://core.invalid/core/v1/posts/#{created.fetch("post_id")}/original",
+      "HTTP_AUTHORIZATION" => "Bearer #{read_token}")
+    assert_equal 200, orig.status
+    assert_equal large_png.bytesize, orig.body.bytesize
+    assert_equal Digest::SHA256.hexdigest(large_png), orig["X-Booeluo-SHA256"]
+
+    # > 16 MiB still fails closed with HTTP 413
+    oversized = (PNG + ("\x00".b * 16_777_216)).b
+    too_big = @http.post("https://core.invalid/core/v1/ingestions",
+      "HTTP_AUTHORIZATION" => "Bearer #{upload_token}",
+      "HTTP_IDEMPOTENCY_KEY" => "ing-over-16m",
+      "CONTENT_TYPE" => "multipart/form-data; boundary=#{boundary}",
+      input: multipart_body(boundary, oversized, tags: "too_big", rating: "safe"))
+    assert_equal 413, too_big.status
+  end
+
   private
 
   def api_token(scope)
