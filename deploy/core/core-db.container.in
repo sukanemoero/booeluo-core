@@ -14,18 +14,15 @@ ContainerName=@INSTANCE@-db
 User=999:999
 UserNS=keep-id:uid=999,gid=999
 Network=@INSTANCE@-db.network
-NetworkAlias=core-db
 Volume=@CORE_DB_STORAGE@:/var/lib/postgresql:z
 Volume=@CORE_DB_TMPFS_MATERIAL@:/run/core:ro,Z
 Volume=@CORE_DB_CONFIG@:/run/config:ro,Z
 ReadOnly=true
-StopSignal=SIGINT
 StopTimeout=30
 Tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777
 DropCapability=ALL
 NoNewPrivileges=true
-PodmanArgs=--ulimit core=0:0 --pids-limit=160 --memory=1g --cpus=2
-Entrypoint=postgres
+PodmanArgs=--network-alias=core-db --stop-signal=SIGINT --entrypoint=postgres --ulimit core=0:0 --pids-limit=160 --memory=1g --cpus=2
 Exec=-D /var/lib/postgresql/18/docker -c config_file=/run/config/postgresql.conf
 
 [Service]
