@@ -1,23 +1,41 @@
 name: Core rootless acceptance
 on:
+  push:
+    branches: [dev, 'integration/*']
+  pull_request:
+    branches: [dev, 'integration/*']
   workflow_dispatch:
-
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   core:
-    # Provision a clean disposable worker for each run; never run untrusted PRs
-    # on a persistent host with access to deployment credentials or images.
-    runs-on: [self-hosted, linux, rootless-podman, ephemeral]
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     env:
       RUBY_IMAGE: docker.io/library/ruby@sha256:f27392919e908fcde59839b4d2f126e520a27a27318266d58c332d4e6c59bdef
       NODE_IMAGE: docker.io/library/node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
       DEBIAN_IMAGE: docker.io/library/debian@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
       POSTGRES_IMAGE: docker.io/library/postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare rootless Podman and user systemd
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y podman uidmap slirp4netns fuse-overlayfs openssl gnupg openjdk-21-jre-headless
+          uid=$(id -u)
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$uid.service"
+          export XDG_RUNTIME_DIR="/run/user/$uid"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+          printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=%s\n' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
       - name: Pull the reviewed bases
         run: |
           script/core/verify-rootless pull "$RUBY_IMAGE"
