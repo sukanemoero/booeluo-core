@@ -1,0 +1,24 @@
+<%= render "navigation" %>
+<h1>Image ingestion</h1>
+<p><%= @ingestion ? "Direct upload is configured." : "Direct upload is unavailable." %></p>
+<h2>Upload requests</h2>
+<ul>
+  <% @uploads.each do |upload| %>
+    <li><%= upload.created_at %> — <%= upload.file_ext %>, <%= upload.byte_count %> bytes —
+      <% if upload.post_id %>
+        <%= link_to "Published post ##{upload.post_id}", controller: "/post", action: :show, id: upload.post_id %>
+      <% else %>
+        Staged (retry allowed until <%= upload.expires_at %>)
+      <% end %>
+    </li>
+  <% end %>
+</ul>
+<% if @uploads.empty? %>
+  <p>No upload requests.</p>
+<% end %>
+<h2>Recent failures (hourly counts)</h2>
+<ul>
+  <% @failures.each do |failure| %>
+    <li><%= failure.bucket %> — <%= failure.reason %>: <%= failure.occurrences %></li>
+  <% end %>
+</ul>

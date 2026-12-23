@@ -37,6 +37,8 @@ module Moebooru
     # This is necessary if your schema can't be completely dumped by the schema dumper,
     # like if you have constraints or database-specific column types
     config.active_record.schema_format = :sql
+    config.active_storage.draw_routes = false
+    config.active_storage.variant_processor = :disabled
 
     if CONFIG["memcache_servers"]
       config.cache_store = :mem_cache_store, CONFIG["memcache_servers"], {
@@ -53,7 +55,11 @@ module Moebooru
     config.action_controller.asset_host = "#{scheme}#{CONFIG[:file_hosts][:assets]}" if CONFIG[:file_hosts]
     config.action_mailer.default_url_options = { host: "#{scheme}#{CONFIG["server_host"]}" }
 
-    config.middleware.delete ActionDispatch::HostAuthorization
+    if ENV["CORE_RUNTIME"] == "1"
+      config.hosts = [ENV.fetch("CORE_PUBLIC_HOST")]
+    else
+      config.middleware.delete ActionDispatch::HostAuthorization
+    end
 
     config.active_record.belongs_to_required_by_default = false
   end

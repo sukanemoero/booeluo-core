@@ -24,6 +24,8 @@
 
 class InlineImage < ApplicationRecord
   belongs_to :inline
+  before_validation(on: :create, prepend: true) { Core::IngestionGate.require_publication! }
+  before_create(prepend: true) { Core::IngestionGate.require_publication! }
   before_validation :download_source, on: :create
   before_validation :determine_content_type, on: :create
   before_validation :set_image_dimensions, on: :create
@@ -69,6 +71,7 @@ class InlineImage < ApplicationRecord
   end
 
   def file=(f)
+    Core::IngestionGate.require_publication! unless f.nil?
     return if f.nil? || f.size == 0
 
     if f.tempfile.path

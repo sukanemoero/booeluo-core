@@ -7,6 +7,7 @@ gem "jsbundling-rails", ">= 1.3.0"
 gem "terser"
 
 gem "pg"
+gem "jwt", "~> 3.5.0"
 
 gem "diff-lcs", require: [ "diff-lcs", "diff/lcs/array" ]
 gem "dalli"

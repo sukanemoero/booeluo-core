@@ -18,6 +18,14 @@ class ActiveSupport::TestCase
     t
   end
 
+  # Controller fixtures exercise the real Core session lookup. Legacy
+  # session[:user_id] is deliberately ignored by production code.
+  def core_session_for(user_id)
+    user = User.find(user_id)
+    Core::Account.find_or_create_by!(user_id: user.id) { |account| account.state = "active" }
+    { core_token: Core::Session.issue!(user) }
+  end
+
   setup :clear_cache
   setup :reset_thread_variables
 

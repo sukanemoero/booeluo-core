@@ -1,0 +1,35 @@
+#!/bin/sh
+# Validate the same generated units used by lifecycle installation.
+set -eu
+cd "$(dirname "$0")/../.."
+. ./scripts/core-quadlets
+if ! systemctl --user show-environment >/dev/null 2>&1; then
+  echo "A systemd user manager is required for Quadlet generation verification" >&2
+  exit 1
+fi
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/core-quadlet-check.XXXXXXXX")
+trap 'rm -r -- "$scratch"' EXIT
+instance=booeluo-core-check
+image=localhost/core-quadlet-validation@sha256:0000000000000000000000000000000000000000000000000000000000000000
+CORE_IMAGE=$image
+POSTGRES_IMAGE=$image
+CORE_INGESTION_WORKER_IMAGE=$image
+CORE_CLAMD_IMAGE=$image
+CORE_CLAMD_SIGNATURES=$scratch/signatures
+destination=$scratch
+data=$scratch/data
+runtime=$scratch/runtime
+config=$scratch/environment
+storage=$instance-db.volume
+port=8443
+platform=
+ingestion=1
+render_quadlets "$scratch"
+if [ "${CORE_DB_MODE:-managed}" = external ]; then
+  test ! -e "$scratch/$instance-db.container"
+  if grep -E "^(After|Wants|Network)=$instance-db[.]" "$scratch/$instance-app.container"; then
+    echo "External DB mode must not depend on generated PostgreSQL units" >&2
+    exit 1
+  fi
+fi
+validate_quadlets "$scratch"

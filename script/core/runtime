@@ -1,0 +1,59 @@
+#!/bin/sh
+set -eu
+
+# Production material is mounted into tmpfs by the operator/host secret agent.
+# Do not attempt key generation, TLS downgrade or automatic migrations.
+for file in core_session_key core_database_url core_tls_cert core_tls_key core_tls_ca; do
+  test -s "/run/core/$file" || { echo "Missing runtime material: $file" >&2; exit 1; }
+done
+test -n "${CORE_PUBLIC_HOST:-}" || { echo "Missing CORE_PUBLIC_HOST" >&2; exit 1; }
+test -z "${MB_DATABASE_URL:-}" || { echo "MB_DATABASE_URL is unsupported in Core runtime" >&2; exit 1; }
+export SECRET_KEY_BASE="$(cat /run/core/core_session_key)"
+export DATABASE_URL="$(cat /run/core/core_database_url)"
+case "$DATABASE_URL" in
+  postgres://*|postgresql://*) ;;
+  *) echo "Expected PostgreSQL runtime URL" >&2; exit 1 ;;
+esac
+# libpq must verify the server name and trust chain, even when libpq defaults change.
+bundle exec ruby -r uri -e '
+  begin
+    config = URI.parse(ENV.fetch("DATABASE_URL"))
+    options = URI.decode_www_form(config.query.to_s)
+  rescue URI::Error, ArgumentError
+    abort "Invalid PostgreSQL runtime URL"
+  end
+  modes = options.select { |key, _| key == "sslmode" }.map(&:last)
+  certs = options.select { |key, _| key == "sslrootcert" }.map(&:last)
+  abort "Database URL must require verified TLS" unless config.host &&
+    modes == ["verify-full"] && certs.one? && certs.first.start_with?("/run/core/") &&
+    File.readable?(certs.first)
+  if ARGV.first == "--validate" || ENV["CORE_RUNTIME_STRICT"] == "1"
+    db_mode = ENV.fetch("CORE_DB_MODE", "managed")
+    abort "CORE_DB_MODE must be managed or external" unless %w[managed external].include?(db_mode)
+    files = %w[sslcert sslkey].map { |option| options.select { |key, _| key == option }.map(&:last) }
+    has_client_cert = files.all? { |paths| paths.one? && paths.first.match?(%r{\A/run/core/[a-zA-Z0-9_.-]+\z}) &&
+      File.file?(paths.first) && File.readable?(paths.first) }
+    abort "Invalid sslrootcert path" unless certs.first.match?(%r{\A/run/core/[a-zA-Z0-9_.-]+\z})
+    abort "Unsupported PostgreSQL URL option" unless
+      options.all? { |key, _| %w[sslmode sslcert sslkey sslrootcert connect_timeout].include?(key) }
+    if db_mode == "managed"
+      abort "Expected core-db with a dedicated database client certificate and key" unless
+        config.host == "core-db" && config.user == "core_runtime" && !config.password &&
+        (config.port.nil? || config.port == 5432) && config.path.match?(%r{\A/[a-zA-Z0-9_-]+\z}) &&
+        has_client_cert
+    else
+      abort "Expected external PostgreSQL host with verified TLS and cert or password auth" unless
+        config.host.match?(/\A[a-zA-Z0-9._-]+\z/) && config.user.to_s.match?(/\A[a-zA-Z0-9_-]+\z/) &&
+        (config.port.nil? || (1..65535).cover?(config.port)) && config.path.match?(%r{\A/[a-zA-Z0-9_-]+\z}) &&
+        (has_client_cert || (config.password && !config.password.empty?))
+    end
+    if has_client_cert
+      key_mode = File.stat(files.last.first).mode & 0777
+      abort "Restrict permissions on the PostgreSQL client key to 0400 or 0600" unless [0400, 0600].include?(key_mode)
+    end
+    abort "Core session key is too short" if ENV.fetch("SECRET_KEY_BASE").bytesize < 64
+  end
+' -- "$@"
+[ "${1:-}" != --validate ] || exit 0
+export CORE_RUNTIME=1
+exec "$@"

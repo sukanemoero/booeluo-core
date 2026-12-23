@@ -1,0 +1,293 @@
+# Rails runner acceptance for the disposable PostgreSQL fixture.
+require "minitest/autorun"
+require "rack/mock"
+
+class CoreRegistryAcceptance < Minitest::Test
+  def setup
+    unless ActiveRecord::Base.connection_db_config.database == "core_acceptance"
+      raise "Core registry acceptance requires the disposable core_acceptance database"
+    end
+
+    @db = ActiveRecord::Base.connection
+    @db.begin_transaction(joinable: false)
+    suffix = name == "test_cross_transaction_profile_bindings_cannot_attach" ? "-seal" : ""
+    @owner = seed_user("registry-owner#{suffix}")
+    @reader = seed_user("registry-reader#{suffix}")
+    @registry = Core::Registry.new(@owner)
+    @resolver = Core::Snapshot.new(@owner)
+  end
+
+  def teardown
+    @db.rollback_transaction if @db&.transaction_open?
+  end
+
+  def test_snapshot_keeps_pins_when_the_catalog_changes
+    connection, original, model, _, _, _, strategy, selected = graph
+    assert_raises(Core::Registry::Stale) do
+      @registry.activate!(strategy.id, generation: 0, revision_id: selected.id)
+    end
+    _, replacement = @registry.revise!(connection.id, generation: 0, settings: connection_settings("replacement"))
+    @registry.activate!(connection.id, generation: 1, revision_id: replacement.id)
+    _, replacement_model = @registry.revise!(model.id, generation: 0, settings: { "model_code" => "new" },
+      dependency_id: replacement.id)
+    @registry.activate!(model.id, generation: 1, revision_id: replacement_model.id)
+
+    snapshot = Core::Snapshot.payload(@resolver.active!(strategy.id), endpoint: false)
+    assert_equal selected.id, snapshot.fetch(:revision_id)
+    assert_equal %w[strategy profile model connection], snapshot.fetch(:revisions).pluck(:kind)
+    assert_equal original.id, snapshot.fetch(:revisions).last.fetch(:id)
+    refute_includes snapshot.to_json, "security:"
+    refute_includes snapshot.to_json, "provider.invalid"
+    assert_raises(FrozenError) { snapshot.fetch(:revisions).last.fetch(:settings)["protocol"] = "changed" }
+
+    @registry.archive!(connection.id, generation: 2)
+    assert_raises(ActiveRecord::RecordNotFound) { @resolver.active!(strategy.id) }
+    complete_history = @resolver.revision!(strategy.id, selected.id)
+    assert_equal original.id, complete_history.last.id
+    assert_equal %w[create revise activate archive],
+      Core::AuditEvent.where(resource_id: connection.id).order(:generation).pluck(:action)
+  end
+
+  def test_typed_config_and_database_sealing
+    connection, connection_revision, _, model_revision, profile, profile_revision, _, strategy_revision = graph
+    assert_equal 8, connection_revision.settings.fetch("connect_timeout_seconds")
+    assert_equal 2, strategy_revision.settings.fetch("max_attempts")
+    assert_raises(Core::Registry::Invalid) do
+      @registry.revise!(connection.id, generation: 0,
+        settings: connection_settings.merge("endpoint" => "https://synthetic@provider.invalid/v1"))
+    end
+    assert_raises(Core::Registry::Invalid) do
+      @registry.create!(name: "Invalid model", kind: "model", dependency_id: connection_revision.id,
+        settings: { "model_code" => "synthetic", "context_window" => 32, "max_output_tokens" => 33 })
+    end
+    params = { settings: { "overrides" => { "max_output_tokens" => 65 } },
+      bindings: [{ "model_revision_id" => model_revision.id, "role" => "primary", "priority" => 0 }] }
+    assert_raises(Core::Registry::Invalid) { @registry.revise!(profile.id, generation: 0, **params) }
+    assert_raises(Core::Registry::Invalid) do
+      @registry.revise!(profile.id, generation: 0, settings: {}, bindings: params.fetch(:bindings) * 17)
+    end
+    assert_equal 0, profile.reload.generation
+    assert_equal 1, Core::Revision.where(resource_id: profile.id).count
+
+    assert_db_rejected do
+      Core::ProfileBinding.create!(profile_revision_id: profile_revision.id,
+        model_revision_id: model_revision.id, role: "late", priority: 0)
+    end
+    assert_db_rejected do
+      Core::Revision.create!(resource_id: profile.id, kind: "profile", settings: {}, created_by: @owner.id)
+    end
+    assert_db_rejected { connection.update!(name: "Renamed") }
+    assert_db_rejected { connection_revision.update!(settings: {}) }
+    @db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+    assert_equal 1, Core::ProfileBinding.where(profile_revision_id: profile_revision.id).count
+  end
+
+  def test_permissions_are_exact_and_transitive
+    connection, _, model, _, profile, _, strategy, _ = graph
+    [strategy, profile, model].each { |resource| grant(resource, "use") }
+    resolver = Core::Snapshot.new(@reader)
+    assert_raises(ActiveRecord::RecordNotFound) { resolver.active!(strategy.id) }
+    grant(connection, "use")
+    assert_equal 4, resolver.active!(strategy.id).length
+    assert_raises(ActiveRecord::RecordNotFound) { resolver.active!(strategy.id, permission: "view") }
+
+    group = Core::Group.create!(name: "registry-readers")
+    membership = Core::Membership.create!(group_id: group.id, user_id: @reader.id)
+    [strategy, profile, model, connection].each do |resource|
+      @registry.change_grant!(resource.id, generation: resource.reload.generation, permission: "view", group_id: group.id)
+    end
+    assert_equal 4, resolver.active!(strategy.id, permission: "view").length
+    membership.destroy!
+    assert_raises(ActiveRecord::RecordNotFound) { resolver.active!(strategy.id, permission: "view") }
+
+    Core::Account.find(@reader.id).update!(state: "suspended")
+    assert_raises(ActiveRecord::RecordNotFound) { resolver.active!(strategy.id) }
+  end
+
+  def test_snapshot_includes_the_entire_maximum_sized_graph
+    bindings = 16.times.map do |index|
+      _, connection = @registry.create!(name: "Provider #{index}", kind: "connection", settings: connection_settings)
+      _, model = @registry.create!(name: "Model #{index}", kind: "model",
+        settings: { "model_code" => "synthetic-#{index}" }, dependency_id: connection.id)
+      { "model_revision_id" => model.id, "role" => "primary", "priority" => index }
+    end
+    _, profile = @registry.create!(name: "Profile", kind: "profile", settings: {}, bindings: bindings)
+    strategy, revision = @registry.create!(name: "Strategy", kind: "strategy", dependency_id: profile.id,
+      settings: { "semantics_version" => 1, "timeout_seconds" => 20, "selection" => "primary_only" })
+    @registry.activate!(strategy.id, generation: 0, revision_id: revision.id)
+
+    @resolver.active!(strategy.id)
+    queries = 0
+    count = lambda do |_, _, _, _, payload|
+      queries += 1 if payload[:sql].lstrip.start_with?("WITH RECURSIVE")
+    end
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    snapshot = ActiveSupport::Notifications.subscribed(count, "sql.active_record") do
+      payload = nil
+      Core::Revision.uncached do
+        10.times { payload = Core::Snapshot.payload(@resolver.active!(strategy.id), endpoint: false) }
+      end
+      payload
+    end
+    per_snapshot_ms = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 100
+    puts format("Synthetic warm 34-node snapshots: %d graph statements / 10 requests, %.2f ms average.",
+      queries, per_snapshot_ms)
+    assert_equal 10, queries
+    assert_equal 34, snapshot.fetch(:revisions).length
+    assert_equal bindings, snapshot.fetch(:revisions).second.fetch(:bindings)
+  end
+
+  def test_cross_transaction_profile_bindings_cannot_attach
+    _, _, _, model, _, _, _, _ = graph
+    profile = Core::Resource.create!(owner_id: @owner.id, name: "Seal fixture", kind: "profile")
+    revision_id = @db.select_value("SELECT nextval(pg_get_serial_sequence('core_revisions', 'id'))")
+    @db.commit_transaction
+
+    staged = Queue.new
+    resume = Queue.new
+    writer = Thread.new do
+      Core::ProfileBinding.transaction do
+        Core::ProfileBinding.create!(profile_revision_id: revision_id, model_revision_id: model.id,
+          role: "late", priority: 0)
+        staged << true
+        resume.pop
+        Core::ProfileBinding.with_connection do |connection|
+          connection.execute("SET CONSTRAINTS core_binding_transaction IMMEDIATE")
+        end
+      end
+    rescue ActiveRecord::StatementInvalid => error
+      error.message
+    end
+    assert staged.pop(timeout: 5), "competing binding did not stage"
+
+    Core::Revision.transaction do
+      Core::ProfileBinding.create!(profile_revision_id: revision_id, model_revision_id: model.id,
+        role: "primary", priority: 0)
+      Core::Revision.create!(id: revision_id, resource_id: profile.id, kind: "profile",
+        settings: {}, created_by: @owner.id)
+    end
+    resume << true
+    assert_match(/bindings must be written with their profile revision/, writer.value)
+    assert_equal ["primary"], Core::ProfileBinding.where(profile_revision_id: revision_id).pluck(:role)
+  ensure
+    resume << true if writer&.alive?
+  end
+
+  def test_portable_export_and_atomic_idempotent_import
+    _, original, _, _, _, _, strategy, _ = graph
+    exporter = Core::RegistryTransfer.new(@owner)
+    document = exporter.export!(resource_id: strategy.id)
+    refute_includes document.to_json, "security:"
+    refute_includes document.to_json, "credential_ref"
+    args = { source: "synthetic-backend", document: document, approved_owner_id: @reader.id,
+      credential_refs: { original.id.to_s => "security:approved_import" } }
+
+    importer = Core::RegistryTransfer.new(@reader)
+    assert_equal({ "validated_revisions" => 4 }, importer.import!(**args, dry_run: true))
+    assert_empty Core::Resource.where(owner_id: @reader.id)
+
+    imported = importer.import!(**args)
+    assert_equal imported, importer.import!(**args)
+    assert_equal 4, Core::Resource.where(owner_id: @reader.id, active_revision_id: nil).count
+    original_model = document.fetch("revisions").find { |row| row["kind"] == "model" }
+    local_model = Core::Revision.find(imported.fetch(original_model.fetch("source_revision_id")).fetch("revision_id"))
+    assert_equal imported.fetch(original.id.to_s).fetch("revision_id"), local_model.dependency_id
+
+    changed = document.deep_dup
+    changed.fetch("revisions").last.fetch("settings")["timeout_seconds"] = 10
+    assert_raises(Core::Registry::Stale) { importer.import!(**args, document: changed) }
+    invalid = document.deep_dup
+    invalid.fetch("revisions").last["dependency_source_revision_id"] = "unknown"
+    assert_raises(ActiveRecord::RecordNotFound) { importer.import!(**args, source: "second-backend", document: invalid) }
+    refute Core::RegistryTransfer::ResourceMapping.exists?(source: "second-backend")
+    assert_equal 4, Core::Resource.where(owner_id: @reader.id).count
+  end
+
+  def test_http_filters_history_and_scoped_redaction
+    connection, original, _, _, _, _, strategy, selected = graph
+    Core::Identity.create!(user_id: @owner.id, issuer: "https://issuer.invalid", subject: "registry-owner")
+    oidc_constructor = Core::Oidc.method(:new)
+    access_token = Core::Oidc.instance_method(:access_token)
+    Core::Oidc.define_singleton_method(:new) { allocate }
+    Core::Oidc.define_method(:access_token) do |token, scope:|
+      raise Core::Oidc::Error unless token == scope
+
+      { "iss" => "https://issuer.invalid", "sub" => "registry-owner", "iat" => Time.now.to_i }
+    end
+
+    rows = api_get("/resources?kind=connection&q=provider&state=draft")
+    assert_equal [connection.id], JSON.parse(rows.body).fetch("items").pluck("id")
+    history = api_get("/resources/#{connection.id}/revisions")
+    assert_equal [original.id], JSON.parse(history.body).fetch("items").pluck("id")
+    assert_empty JSON.parse(api_get("/resources/#{connection.id}/revisions?after=#{original.id}").body).fetch("items")
+    assert_equal 422, api_get("/resources?after=-1").status
+
+    detail = api_get("/resources/#{connection.id}/revisions/#{original.id}")
+    assert_equal 200, detail.status
+    assert_equal "https://provider.invalid/v1", JSON.parse(detail.body).dig("settings", "endpoint")
+    refute_includes detail.body, "security:"
+
+    path = "/resources/#{strategy.id}/snapshot"
+    assert_equal 401, api_get(path).status
+    snapshot = api_get(path, token: "core.registry.use")
+    assert_equal 200, snapshot.status
+    assert_equal "no-store", snapshot["Cache-Control"]
+    assert_equal selected.id, JSON.parse(snapshot.body).fetch("revision_id")
+    refute_includes snapshot.body, "credential_ref"
+    refute_includes snapshot.body, "provider.invalid"
+    assert_equal 401, api_get("/resources/#{strategy.id}/dependencies", token: "core.registry.use").status
+    assert_equal 4, JSON.parse(api_get("/resources/#{strategy.id}/dependencies").body).fetch("revisions").length
+
+    @registry.archive!(connection.id, generation: 0)
+    assert_equal 404, api_get(path, token: "core.registry.use").status
+    archived = api_get("/resources?state=archived")
+    assert_equal [connection.id], JSON.parse(archived.body).fetch("items").pluck("id")
+    assert_equal 200, api_get("/resources/#{connection.id}/revisions").status
+  ensure
+    Core::Oidc.define_method(:access_token, access_token) if access_token
+    Core::Oidc.define_singleton_method(:new, oidc_constructor) if oidc_constructor
+  end
+
+  private
+
+  def graph
+    connection, initial = @registry.create!(name: "Provider", kind: "connection", settings: connection_settings)
+    model, model_revision = @registry.create!(name: "Model", kind: "model",
+      settings: { "model_code" => "synthetic", "context_window" => 128, "max_output_tokens" => 64 },
+      dependency_id: initial.id)
+    profile, profile_revision = @registry.create!(name: "Profile", kind: "profile",
+      settings: { "overrides" => { "temperature" => 0.3, "max_output_tokens" => 32 } },
+      bindings: [{ "model_revision_id" => model_revision.id, "role" => "primary", "priority" => 0 }])
+    strategy, strategy_revision = @registry.create!(name: "Strategy", kind: "strategy",
+      settings: { "semantics_version" => 1, "timeout_seconds" => 30, "max_attempts" => 2 }, dependency_id: profile_revision.id)
+    @registry.activate!(strategy.id, generation: 0, revision_id: strategy_revision.id)
+    [connection, initial, model, model_revision, profile, profile_revision, strategy, strategy_revision]
+  end
+
+  def connection_settings(suffix = "original")
+    { "endpoint" => "https://provider.invalid/v1", "credential_ref" => "security:registry_#{suffix}",
+      "protocol" => "https-json", "connect_timeout_seconds" => 8 }
+  end
+
+  def seed_user(name)
+    user = User.insert_all!([{ name: name, name_normalized: name, password_hash: "synthetic-disabled",
+      level: User.get_user_level(:member) }], returning: [:id]).rows.first.first
+    Core::Account.create!(user_id: user, state: "active")
+    User.find(user)
+  end
+
+  def grant(resource, permission)
+    @registry.change_grant!(resource.id, generation: resource.reload.generation, permission: permission, user_id: @reader.id)
+  end
+
+  def assert_db_rejected
+    assert_raises(ActiveRecord::StatementInvalid) do
+      @db.transaction(requires_new: true) { yield }
+    end
+  end
+
+  def api_get(path, token: "core.registry.read")
+    Rack::MockRequest.new(Rails.application).get("https://core.invalid/core/v1#{path}",
+      "HTTP_AUTHORIZATION" => "Bearer #{token}", "REMOTE_ADDR" => "192.0.2.10")
+  end
+end

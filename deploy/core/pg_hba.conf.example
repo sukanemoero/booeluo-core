@@ -1,0 +1,4 @@
+# Issue client certs with the exact role name; use a dedicated client CA.
+hostssl all core_runtime all cert clientname=CN
+hostssl all core_migrator all cert clientname=CN
+hostnossl all all all reject

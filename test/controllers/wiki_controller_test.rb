@@ -10,18 +10,18 @@ class WikiControllerTest < ActionController::TestCase
   def test_destroy
     page = create_page("hoge")
 
-    post :destroy, params: { title: "hoge" }, session: { user_id: 2 }
+    post :destroy, params: { title: "hoge" }, session: core_session_for(2)
     assert_nil(WikiPage.find_by_id(page.id))
   end
 
   def test_lock
     page = create_page("hoge")
 
-    post :lock, params: { title: "hoge" }, session: { user_id: 2 }
+    post :lock, params: { title: "hoge" }, session: core_session_for(2)
     page.reload
     assert_equal(true, page.is_locked?)
 
-    post :unlock, params: { title: "hoge" }, session: { user_id: 2 }
+    post :unlock, params: { title: "hoge" }, session: core_session_for(2)
     page.reload
     assert_equal(false, page.is_locked?)
   end
@@ -43,10 +43,10 @@ class WikiControllerTest < ActionController::TestCase
   end
 
   def test_create
-    get :add, params: { title: "moge" }, session: { user_id: 4 }
+    get :add, params: { title: "moge" }, session: core_session_for(4)
     assert_response :success
 
-    post :create, params: { wiki_page: { title: "hoge", body: "hoge hoge" } }, session: { user_id: 4 }
+    post :create, params: { wiki_page: { title: "hoge", body: "hoge hoge" } }, session: core_session_for(4)
     page = WikiPage.find_by_title("hoge")
     assert_not_nil(page)
     assert_equal("hoge hoge", page.body)
@@ -56,13 +56,13 @@ class WikiControllerTest < ActionController::TestCase
     page = create_page("hoge")
     page.update(body: "moge moge")
 
-    get :edit, params: { title: "hoge" }, session: { user_id: 4 }
+    get :edit, params: { title: "hoge" }, session: core_session_for(4)
     assert_response :success
 
-    get :edit, params: { title: "hoge", version: 1 }, session: { user_id: 4 }
+    get :edit, params: { title: "hoge", version: 1 }, session: core_session_for(4)
     assert_response :success
 
-    post :update, params: { wiki_page: { title: "hoge", body: "soge king" } }, session: { user_id: 4 }
+    post :update, params: { wiki_page: { title: "hoge", body: "soge king" } }, session: core_session_for(4)
     page.reload
     assert_equal("soge king", page.body)
   end
@@ -80,7 +80,7 @@ class WikiControllerTest < ActionController::TestCase
     page.update(body: "hoge 2")
     page.update(body: "hoge 3")
 
-    post :revert, params: { title: "hoge", version: 1 }, session: { user_id: 4 }
+    post :revert, params: { title: "hoge", version: 1 }, session: core_session_for(4)
     page.reload
     assert_equal("hoge", page.body)
   end
@@ -90,7 +90,7 @@ class WikiControllerTest < ActionController::TestCase
     page.update(body: "hoge hoge")
     page.update(body: "hoge hoge hoge")
 
-    post :revert, params: { title: "hoge", version: 2 }, session: { user_id: 4 }
+    post :revert, params: { title: "hoge", version: 2 }, session: core_session_for(4)
     page.reload
     assert_equal("hoge hoge hoge", page.body)
   end
@@ -126,7 +126,7 @@ class WikiControllerTest < ActionController::TestCase
   def test_rename
     create_page("moge")
 
-    get :rename, params: { title: "moge" }, session: { user_id: 2 }
+    get :rename, params: { title: "moge" }, session: core_session_for(2)
     assert_response :success
   end
 end

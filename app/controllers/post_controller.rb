@@ -2,11 +2,11 @@ class PostController < ApplicationController
   layout "default"
   helper :avatar
 
-  before_action :member_only, only: [ :create, :destroy, :delete, :flag, :revert_tags, :activate, :update_batch, :vote ]
-  before_action :post_member_only, only: [ :update, :upload, :flag ]
+  before_action :member_only, only: [ :create, :destroy, :delete, :flag, :revert_tags, :activate, :update_batch, :vote, :update ]
+  before_action :member_only, only: [:upload]
   before_action :janitor_only, only: [ :moderate, :undelete ]
   before_action :set_query_date, only: [ :popular_by_day, :popular_by_week, :popular_by_month ]
-  after_action :save_tags_to_cookie, only: [ :update, :create ]
+  after_action :save_tags_to_cookie, only: [:update]
 
   helper :wiki, :tag, :comment, :pool, :favorite, :advertisements
 
@@ -33,64 +33,29 @@ class PostController < ApplicationController
   end
 
   def create
-    if @current_user.is_member_or_lower? && Post.where(user_id: @current_user.id).where("created_at > ?", 1.day.ago).count >= CONFIG["member_post_limit"]
-      respond_to_error("Daily limit exceeded", { action: "error" }, status: 421)
-      return
+    response.headers["Cache-Control"] = "no-store"
+    input = params[:post]
+    unless Core::IngestionGate.available? && request.media_type == "multipart/form-data" &&
+        input.is_a?(ActionController::Parameters) && input[:file].is_a?(ActionDispatch::Http::UploadedFile) &&
+        (input.keys - %w[file source parent_id rating tags]).empty? &&
+        [input[:source], input[:parent_id], params[:anonymous], params[:url], params[:source]].all? { |value| value.nil? || value == "" }
+      raise Core::IngestionGate::Unavailable
     end
 
-    if @current_user.is_privileged_or_higher?
-      status = "active"
-    else
-      status = "pending"
-    end
-
-    if params[:anonymous] == "1" && @current_user.is_contributor_or_higher?
-      user_id = nil
-      # FIXME: someone track down the user of Thread evilry here and nuke
-      #        it please?
-      Thread.current["danbooru-user"] = nil
-      Thread.current["danbooru-user_id"] = nil
-      Thread.current["danbooru-ip_addr"] = request.remote_ip
-    else
-      user_id = @current_user.id
-    end
-
-    @post = Post.new(post_params_for_create.merge(updater_user_id: user_id, updater_ip_addr: request.remote_ip, user_id: user_id, ip_addr: request.remote_ip, status: status))
-    begin
-      @post.save
-    rescue ActiveRecord::RecordNotUnique
-      return handle_duplicate
-    end
-
-    if @post.errors.empty?
-      if params[:md5] && @post.md5 != params[:md5].downcase
-        @post.destroy
-        respond_to_error("MD5 mismatch", { action: "error" }, status: 420)
-      else
-        api_data = { post_id: @post.id, location: url_for(controller: "post", action: "show", id: @post.id) }
-        if CONFIG["dupe_check_on_upload"] && @post.image? && @post.parent_id.nil?
-          if params[:format] == "xml" || params[:format] == "json"
-            options = { services: SimilarImages.get_services("local"), type: :post, source: @post }
-
-            res = SimilarImages.similar_images(options)
-            unless res[:posts].empty?
-              @post.tags = @post.tags + " possible_duplicate"
-              @post.save!
-              api_data[:has_similar_hits] = true
-            end
-          end
-
-          api_data[:similar_location] = url_for(controller: "post", action: "similar", id: @post.id, initial: 1)
-          respond_to_success("Post uploaded", { controller: "post", action: "similar", id: @post.id, initial: 1 }, api: api_data)
-        else
-          respond_to_success("Post uploaded", { controller: "post", action: "show", id: @post.id, tag_title: @post.tag_title }, api: api_data)
-        end
-      end
-    elsif @post.errors[:md5].any?
-      handle_duplicate
-    else
-      respond_to_error(@post, action: "error")
-    end
+    operation = Core::IngestionPublication.new(user: @current_user, token: session[:core_token], ip: request.remote_ip)
+      .call(file: input[:file], tags: input.fetch(:tags, ""), rating: input.fetch(:rating, "q"),
+        key: request.headers["Idempotency-Key"], md5: params[:md5])
+    destination = { controller: "post", action: "show", id: operation.post_id }
+    respond_to_success("Post uploaded", destination, api: { post_id: operation.post_id,
+      operation_id: operation.id, sha256: operation.sha256, location: url_for(destination.merge(only_path: true)) })
+  rescue Core::IngestionWorkers::Rejected
+    head :unprocessable_entity
+  rescue Core::IngestionPublication::Conflict
+    head :conflict
+  rescue Core::IngestionPublication::Limited
+    head :too_many_requests
+  rescue Core::IngestionPublication::Forbidden
+    head :forbidden
   end
 
   def moderate
@@ -226,6 +191,7 @@ class PostController < ApplicationController
       if @post.status == "deleted"
         if params[:destroy]
           if @current_user.is_mod_or_higher?
+            return head :conflict if Core::Ingestion.exists?(post_id: @post.id)
             @post.delete_from_database
             respond_to_success("Post deleted permanently", action: "show", id: params[:id])
           else
@@ -571,6 +537,7 @@ class PostController < ApplicationController
   end
 
   def similar
+    Core::IngestionGate.require_publication! if params[:file].present? || params[:url].present?
     @params = params
     unless params[:file].is_a?(ActionDispatch::Http::UploadedFile) then params.delete(:file) end
     if params[:url].blank? then params.delete(:url) end
@@ -824,27 +791,6 @@ class PostController < ApplicationController
   end
 
   private
-
-  def handle_duplicate
-    p = Post.find_by(md5: @post.md5)
-
-    p.tags = "#{p.cached_tags} #{params[:post][:tags]}"
-    p.updater_user_id = @current_user.id
-    p.updater_ip_addr = request.remote_ip
-    p.source ||= @post.source.presence
-    p.save
-
-    api_data = {
-      location: url_for(controller: "post", action: "show", id: p.id),
-      post_id: p.id
-    }
-
-    respond_to_error("Post already exists", { controller: "post", action: "show", id: p.id, tag_title: @post.tag_title }, api: api_data, status: 423)
-  end
-
-  def post_params_for_create
-    params.require(:post).permit(:file, :source, :parent_id, :rating, :tags, :is_held)
-  end
 
   def post_params_for_update
     post_params_for_update_single(params.require(:post))

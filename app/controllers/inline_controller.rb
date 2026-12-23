@@ -34,6 +34,7 @@ class InlineController < ApplicationController
   end
 
   def add_image
+    Core::IngestionGate.require_publication! if request.post?
     @inline = Inline.find(params[:id])
 
     unless @current_user.has_permission?(@inline)
@@ -93,6 +94,7 @@ class InlineController < ApplicationController
   # Create a copy of an inline image and all of its images.  Allow copying from images
   # owned by someone else.
   def copy
+    Core::IngestionGate.require_publication!
     inline = Inline.find(params[:id])
     new_inline = Inline.new(user_id: @current_user.id, description: inline.description)
 
@@ -116,6 +118,7 @@ class InlineController < ApplicationController
   end
 
   def crop
+    Core::IngestionGate.require_publication! if request.post?
     @inline = Inline.find(params[:id])
     @image = @inline.inline_images.take!
 

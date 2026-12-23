@@ -1,74 +1,67 @@
-[![Code Climate](https://codeclimate.com/github/moebooru/moebooru.png)](https://codeclimate.com/github/moebooru/moebooru)
+# Booeluo Core
 
-Moebooru
-========
+Booeluo Core is a Rails and PostgreSQL image board based on
+[Moebooru](https://github.com/moebooru/moebooru). It provides a native web
+interface, application administration, and versioned APIs.
 
-An image board.
+## Architecture
 
-* [Source Repository](https://github.com/moebooru/moebooru)
+Core is authoritative for Booru data and media, application accounts and
+identity mappings, groups, roles, resource permissions, AI resource definitions,
+immutable revisions, and authorized configuration snapshots.
 
-Requirements
-------------
+Security owns centralized authentication, secrets, and PKI. Backend owns
+inference, jobs, and worker orchestration. The Booeluo platform owns
+distribution, ingress, and platform-wide deployment. Core is private by default
+and requires neither a public IP nor a directly exposed public port.
 
-As this is ongoing project, there will be more changes on requirement as this project goes. Currently this application is developed using:
+## Features
 
-* Ruby (3.3 or later)
-* PostgreSQL (15 or later)
-* Bundler gem
-* node.js (20.0 or later)
-* ImageMagick
-* And various other requirement for the gems (check `Gemfile` for the list)
+- Native Booru browsing, search, and management.
+- OIDC sign-in with local application authorization.
+- Versioned Connections, Models, Profiles, and Strategies, with dependency
+  checks and scoped configuration snapshots.
+- Opt-in direct image upload with isolated malware scanning and decoding.
 
-On RHEL, it goes like this (untested):
+## Requirements
 
-* ImageMagick
-* gcc
-* gcc-c++
-* git
-* jhead
-* libxslt-devel
-* libyaml-devel
-* nodejs
-* openssl-devel
-* pcre-devel
-* postgresql15-devel
-* postgresql15-server
+- Rootless Podman is mandatory.
+- PostgreSQL 18 and dedicated TLS material for deployment.
+- A Security OIDC provider for sign-in.
+- ClamAV and isolated decoder workers when direct uploads are enabled.
 
-Base, EPEL, dnf module, and postgresql official repositories contain all the requirements.
+## Getting Started
 
-Installation
-------------
+Use a non-root account with Podman, Quadlet, and a running systemd user
+manager. Set `RUBY_IMAGE`, `NODE_IMAGE`, and `POSTGRES_IMAGE` to the reviewed
+digest references in the [acceptance workflow](.github/workflows/tests.yml).
+Pre-pull those images with `script/core/verify-rootless pull IMAGE`.
 
-### Database Setup
+```sh
+make build
+make test
+```
 
-After initializing PostgreSQL database, create user for moebooru with `createdb` privilege:
+`make test` uses a disposable database. For standalone Rootless Podman
+installation (managed PG18 or external PostgreSQL, local TLS certificates, and
+peer OIDC wiring), see [docs/core/install.md](docs/core/install.md).
 
-    postgres# create user moebooru_user with password 'the_password' createdb;
+## Documentation
 
+- [Standalone installation](docs/core/install.md)
+- [Architecture](docs/core/implementation.md)
+- [Integration contracts](docs/core/contracts.md)
+- [OpenAPI specification](docs/core/openapi.yml)
+- [Operations](docs/core/operations.md)
+- [Testing and release qualification](docs/core/report.md)
 
-### Rails Setup (development)
+## Development Status
 
-* Run `bundle install`
-* Create `config/database.yml` and `config/local_config.rb`
-* Initialize database with `bundle exec rake db:reset`
-* Run `bundle exec rake db:migrate`
-* Start the server (`bundle exec rails server`)
-* Start asset builder server (`npm run build -- --watch`)
+Local Phase II acceptance passed. The historical Rails regression suite,
+live Security and Backend integration, and production deployment qualification
+remain open. See [release criteria](docs/core/report.md#release-criteria).
 
-Configuration
--------------
+## License
 
-See `config/local_config.rb.example`. Additionally, as I move to ENV-based configuration, here's the list of currently supported ENV variables:
-
-- `MB_DATABASE_URL`: sets database connection configuration. Syntax: `postgres://<user>(:<pass>)@<host>(:<port>)/<dbname>`.
-- `MB_MEMCACHE_SERVERS`: addresses of memcache servers. Separated by comma.
-- `MB_PIWIK_HOST`: sets the host this application will attempt to contact a Piwik installation at. Defaults to false to not use Piwik if unset.
-- `MB_PIWIK_ID`: sets the Site ID this application will send analytics data for.
-- `MB_THREADS`: sets number of threads this application is running. Currently used to determine number of connection pool for `memcached`. Defaults to 1 if unset.
-
-Plans
------
-
-* Bug fixes
-* Documentation
-* And more!
+See [LICENSE](LICENSE) for the terms and the upstream copyright notices for
+Albert Yi and nanaya.

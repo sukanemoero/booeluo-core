@@ -1,0 +1,36 @@
+[Quadlet]
+DefaultDependencies=false
+
+[Unit]
+Description=Booeluo Core Rails
+@CORE_DB_UNIT_WANTS@
+@CORE_DB_UNIT_AFTER@
+
+[Container]
+GlobalArgs=--remote=false
+Image=@CORE_IMAGE_DIGEST@
+Pull=never
+LogDriver=journald
+Label=io.booeluo.core.instance=@INSTANCE@
+ContainerName=@INSTANCE@-app
+User=1000:1000
+UserNS=keep-id:uid=1000,gid=1000
+@CORE_DB_NETWORK@
+@CORE_PLATFORM_NETWORK@
+PublishPort=127.0.0.1:@CORE_PORT@:8443
+Environment=CORE_RUNTIME_STRICT=1
+EnvironmentFile=@CORE_NONSECRET_CONFIG@
+Volume=@CORE_TMPFS_MATERIAL@:/run/core:ro,z
+Volume=@CORE_MEDIA@:/app/public/data:ro,Z
+ReadOnly=true
+Tmpfs=/tmp:rw,nosuid,nodev,noexec,size=256m,mode=1777
+Tmpfs=/app/tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777
+Tmpfs=/app/log:rw,nosuid,nodev,noexec,size=32m,mode=1777
+DropCapability=ALL
+NoNewPrivileges=true
+PodmanArgs=--stop-timeout=30 --stop-signal=SIGINT --ulimit core=0:0 --pids-limit=128 --memory=768m --cpus=2
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60

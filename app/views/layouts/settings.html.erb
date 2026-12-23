@@ -16,9 +16,6 @@
     <ul class="sidebar-menu">
       <% [
         [t('user.edit.title'), { controller: '/user', action: :edit }],
-        [t('settings.api.show.title'), settings_api_path],
-        [t('user.change_email.title'), user_change_email_path],
-        [t('user.change_password.title'), user_change_password_path],
       ].each do |title, target| %>
         <li class="sidebar-menu__item">
           <%= link_to title, target %>

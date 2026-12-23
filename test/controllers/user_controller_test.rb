@@ -18,7 +18,7 @@ class UserControllerTest < ActionController::TestCase
   end
 
   def test_show
-    get :show, params: { id: 1 }, session: { user_id: 1 }
+    get :show, params: { id: 1 }, session: core_session_for(1)
     assert_response :success
   end
 
@@ -28,7 +28,7 @@ class UserControllerTest < ActionController::TestCase
     member = User.find(4)
 
     # Should fail
-    post :invites, params: { member: { name: "member", level: 33 } }, session: { user_id: 2 }
+    post :invites, params: { member: { name: "member", level: 33 } }, session: core_session_for(2)
     member.reload
     assert_equal(CONFIG["user_levels"]["Member"], member.level)
 
@@ -37,14 +37,14 @@ class UserControllerTest < ActionController::TestCase
     mod.invite_count = 10
     mod.save
     ur = UserRecord.create(user_id: 4, is_positive: false, body: "bad", reported_by: 1)
-    post :invites, params: { member: { name: "member", level: 33 } }, session: { user_id: 2 }
+    post :invites, params: { member: { name: "member", level: 33 } }, session: core_session_for(2)
     member.reload
     assert_equal(CONFIG["user_levels"]["Member"], member.level)
 
     ur.destroy
 
     # Should succeed
-    post :invites, params: { member: { name: "member", level: 50 } }, session: { user_id: 2 }
+    post :invites, params: { member: { name: "member", level: 50 } }, session: core_session_for(2)
     member.reload
     assert_equal(CONFIG["user_levels"]["Contributor"], member.level)
   end
@@ -53,7 +53,7 @@ class UserControllerTest < ActionController::TestCase
     get :home
     assert_response :success
 
-    get :home, session: { user_id: 1 }
+    get :home, session: core_session_for(1)
     assert_response :success
   end
 
@@ -64,75 +64,64 @@ class UserControllerTest < ActionController::TestCase
     # TODO: more parameters
   end
 
-  def test_authentication_failure
+  def test_legacy_authentication_rejects_valid_and_invalid_passwords
     create_user("bob")
 
     get :login
     assert_response :success
 
-    post :authenticate, params: { user: { name: "bob", password: "zugzug2" } }
-    assert_not_nil(assigns(:current_user))
-    assert_equal(true, assigns(:current_user).is_anonymous?)
+    %w[zugzug1 zugzug2].each do |password|
+      post :authenticate, params: { user: { name: "bob", password: password } }
+      assert_response :gone
+      assert_nil session[:core_token]
+    end
   end
 
-  def test_authentication_success
-    create_user("bob")
-
-    post :authenticate, params: { user: { name: "bob", password: "zugzug1" } }
-    assert_not_nil(assigns(:current_user))
-    assert_equal(false, assigns(:current_user).is_anonymous?)
-    assert_equal("bob", assigns(:current_user).name)
-  end
-
-  def test_create
-    setup_action_mailer
-
+  def test_legacy_signup_is_retired
     get :signup
-    assert_response :success
+    assert_response :gone
 
-    post :create, params: { user: { name: "mog", email: "mog@danbooru.com", password: "zugzug1", password_confirmation: "zugzug1" } }
-    mog = User.find_by_name("mog")
-    assert_not_nil(mog)
+    assert_no_difference "User.count" do
+      post :create, params: { user: { name: "mog", email: "mog@example.invalid",
+        password: "zugzug1", password_confirmation: "zugzug1" } }
+    end
+    assert_response :gone
   end
 
   def test_update
-    get :edit, session: { user_id: 4 }
+    get :edit, session: core_session_for(4)
     assert_response :success
 
     original_invite_count = User.find(4).invite_count
-    post :update, params: { user: { invite_count: original_invite_count + 2 } }, session: { user_id: 4 }
+    post :update, params: { user: { invite_count: original_invite_count + 2 } }, session: core_session_for(4)
     assert_equal(original_invite_count, User.find(4).invite_count)
 
-    post :update, params: { user: { receive_dmails: true } }, session: { user_id: 4 }
+    post :update, params: { user: { receive_dmails: true } }, session: core_session_for(4)
     assert_equal(true, User.find(4).receive_dmails?)
   end
 
-  def test_reset_password
-    setup_action_mailer
-
+  def test_legacy_reset_does_not_change_the_password_hash
     old_password_hash = User.find(1).password_hash
 
     get :reset_password
-    assert_response :success
-
-    post :reset_password, params: { user: { name: "admin", email: "wrong@danbooru.com" } }
-    assert_equal(old_password_hash, User.find(1).password_hash)
+    assert_response :gone
 
     post :reset_password, params: { user: { name: "admin", email: "admin@danbooru.com" } }
-    assert_not_equal(old_password_hash, User.find(1).password_hash)
+    assert_response :gone
+    assert_equal old_password_hash, User.find(1).password_hash
   end
 
   def test_block
     setup_action_mailer
 
-    get :block, params: { id: 4 }, session: { user_id: 1 }
+    get :block, params: { id: 4 }, session: core_session_for(1)
     assert_response :success
 
-    post :block, params: { id: 4, ban: { reason: "bad", duration: 5 } }, session: { user_id: 1 }
+    post :block, params: { id: 4, ban: { reason: "bad", duration: 5 } }, session: core_session_for(1)
     banned = User.find(4)
     assert_equal(CONFIG["user_levels"]["Blocked"], banned.level)
 
-    post :unblock, params: { user: { "4" => "1" } }, session: { user_id: 1 }
+    post :unblock, params: { user: { "4" => "1" } }, session: core_session_for(1)
     banned.reload
     assert_equal(CONFIG["user_levels"]["Member"], banned.level)
   end
@@ -140,7 +129,7 @@ class UserControllerTest < ActionController::TestCase
   def test_show_blocked_users
     setup_action_mailer
 
-    get :show_blocked_users, session: { user_id: 1 }
+    get :show_blocked_users, session: core_session_for(1)
     assert_response :success
   end
 end

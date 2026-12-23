@@ -32,25 +32,11 @@
     </div>
   <% end %>
 
+<% if Core::IngestionGate.available? %>
+  <p>Upload one JPEG, PNG, GIF, or WebP image. The request limit is 1 MiB including form fields.
+    URL imports, replacement and similarity scanning are unavailable.</p>
   <%= form_tag({:controller => "post", :action => "create"}, :level => :member, :multipart => true, :id => "edit-form") do %>
     <div id="posts">
-      <% if params[:url] %>
-        <%= tag :img, :src => params['url'], :alt => params['url'], :title => 'Preview', :id => 'image' %>
-        <p id="scale"></p>
-        <script type="text/javascript">
-        document.observe("dom:loaded", function() {
-          if ($("image").height > 400) {
-            var width = $("image").width
-            var height = $("image").height
-            var ratio = 400.0 / height
-            $("image").width = width * ratio
-            $("image").height = height * ratio
-            $("scale").innerHTML = "Scaled " + parseInt(100 * ratio) + "%"
-          }
-        })
-        </script>
-      <% end %>
-
       <table class="form">
         <tfoot>
           <tr>
@@ -69,21 +55,7 @@
         <tbody>
           <tr>
             <th width="15%"><label for="post_file"><%= t('.form.file') %></label></th>
-            <td width="85%"><%= file_field "post", "file", :size => 50, :tabindex => 1 %><span class="similar-results" style="display: none;"></span></td>
-          </tr>
-          <tr>
-            <th>
-              <label for="post_source"><%= t('.form.source._') %></label>
-              <% unless @current_user.is_privileged_or_higher? %>
-                <p><%= t('.form.source.info') %></p>
-              <% end %>
-            </th>
-            <td>
-              <%= text_field "post", "source", :value => (params["url"] || params["ref"]), :size => 50, :tabindex => 2 %>
-              <% if CONFIG["enable_artists"] %>
-                <%= link_to t(".form.find_artist"), "#", :class => "js-related-tags--autoload", :data => { :toggle => "related-tags", :type => "artist-url" } %>
-              <% end %>
-            </td>
+            <td width="85%"><%= file_field "post", "file", :size => 50, :tabindex => 1 %></td>
           </tr>
           <tr>
             <th>
@@ -100,10 +72,6 @@
               <%= link_to t(".form.find_related.copyrights"), "#", :data => { :toggle => "related-tags", :type => "copyright" } %> |
               <%= link_to t(".form.find_related.circles"), "#", :data => { :toggle => "related-tags", :type => "circle" } %>
             </td>
-          </tr>
-          <tr>
-            <th><label for="post_parent_id"><%= t('.form.parent') %></label></th>
-            <td><%= text_field "post", "parent_id", :value => params["parent"], :size => 5, :tabindex => 4 %></td>
           </tr>
           <tr>
             <th>
@@ -129,20 +97,12 @@
               </label>
             </td>
           </tr>
-          <% if @current_user.is_contributor_or_higher? %>
-            <tr>
-              <th><label for="anonymous"><%= t('.anonymous') %></label></th>
-              <td><%= check_box_tag 'anonymous', '1' %></td>
-            </tr>
-          <% end %>
         </tbody>
       </table>
 
       <div id="related"><em><%= t('.form.find_related.none') %></em></div>
     </div>
   <% end %>
-
-</div>
 
 <script type="text/javascript">
   Post.observe_text_area("post_tags")
@@ -159,7 +119,6 @@
     if(form)
     {
       new PostUploadForm(form, $("progress"));
-      new UploadSimilarSearch(form.down("#post_file"), form.down(".similar-results"));
     }
   }.bindAsEventListener());
 </script>
@@ -169,5 +128,11 @@
   if(TagCompletion)
     TagCompletion.observe_tag_changes_on_submit($("edit-form"), $("post_tags"), null);
 </script>
+
+<% else %>
+  <p>Image ingestion is unavailable. No files can be published while the scanner and decoder are disconnected.</p>
+<% end %>
+
+</div>
 
 <%= render :partial => "footer" %>

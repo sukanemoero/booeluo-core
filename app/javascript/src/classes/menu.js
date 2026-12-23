@@ -23,13 +23,6 @@ export default Menu = class Menu {
       this.syncForumMenu();
       this.showHelpItem();
     }
-    $(document).on('click', '#login-link', function (e) {
-      e.preventDefault();
-      return User.run_login(false, function () {
-        Cookie.put('notice', 'You have been logged in.');
-        return document.location.reload();
-      });
-    });
     $(document).on('click', '#forum-mark-all-read', function (e) {
       e.preventDefault();
       return Forum.markAllRead();

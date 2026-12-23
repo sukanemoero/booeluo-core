@@ -29,7 +29,7 @@ class TagControllerTest < ActionController::TestCase
   end
 
   def test_mass_edit
-    get :mass_edit, session: { user_id: 2 }
+    get :mass_edit, session: core_session_for(2)
     assert_response :success
 
     # Can't easily test the mass_edit action. The daemon process does the actual work.
@@ -44,17 +44,17 @@ class TagControllerTest < ActionController::TestCase
     create_post("hoge moge", 2)
     create_post("lodge", 3)
 
-    get :edit_preview, params: { tags: "hoge" }, session: { user_id: 2 }
+    get :edit_preview, params: { tags: "hoge" }, session: core_session_for(2)
     assert_response :success
   end
 
   def test_update
     create_post("hoge", 1)
 
-    get :edit, params: { name: "hoge" }, session: { user_id: 3 }
+    get :edit, params: { name: "hoge" }, session: core_session_for(3)
     assert_response :success
 
-    post :update, params: { tag: { name: "hoge", tag_type: CONFIG["tag_types"]["Artist"] } }, session: { user_id: 3 }
+    post :update, params: { tag: { name: "hoge", tag_type: CONFIG["tag_types"]["Artist"] } }, session: core_session_for(3)
     assert_equal(CONFIG["tag_types"]["Artist"], Tag.find_by_name("hoge").tag_type)
   end
 

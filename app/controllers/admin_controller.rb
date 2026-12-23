@@ -1,4 +1,7 @@
 class AdminController < ApplicationController
+  prepend_before_action(only: :reset_password) { head :gone }
+  before_action(only: :edit_user) { head :forbidden unless request.get? }
+
   layout "default"
   before_action :admin_only
 

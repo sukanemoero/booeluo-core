@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+if ! command -v podman >/dev/null 2>&1; then
+  echo "Core requires Podman" >&2
+  exit 1
+fi
+if [ "$(id -u)" -eq 0 ] || [ "$(podman --remote=false info --format '{{.Host.Security.Rootless}}')" != true ]; then
+  echo "Core requires rootless Podman" >&2
+  exit 1
+fi
+exec podman --remote=false "$@"

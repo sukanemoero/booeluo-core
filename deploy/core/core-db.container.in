@@ -1,0 +1,30 @@
+[Quadlet]
+DefaultDependencies=false
+
+[Unit]
+Description=Booeluo Core PostgreSQL (pre-provisioned encrypted data)
+
+[Container]
+GlobalArgs=--remote=false
+Image=@POSTGRES_IMAGE_DIGEST@
+Pull=never
+LogDriver=journald
+Label=io.booeluo.core.instance=@INSTANCE@
+ContainerName=@INSTANCE@-db
+User=999:999
+UserNS=keep-id:uid=999,gid=999
+Network=@INSTANCE@-db.network
+Volume=@CORE_DB_STORAGE@:/var/lib/postgresql:z
+Volume=@CORE_DB_TMPFS_MATERIAL@:/run/core:ro,Z
+Volume=@CORE_DB_CONFIG@:/run/config:ro,Z
+ReadOnly=true
+Tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777
+DropCapability=ALL
+NoNewPrivileges=true
+PodmanArgs=--stop-timeout=30 --network-alias=core-db --stop-signal=SIGINT --entrypoint=postgres --ulimit core=0:0 --pids-limit=160 --memory=1g --cpus=2
+Exec=-D /var/lib/postgresql/18/docker -c config_file=/run/config/postgresql.conf
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60

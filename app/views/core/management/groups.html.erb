@@ -1,0 +1,22 @@
+<%= render "navigation" %>
+<h1>Core groups</h1>
+<p>Group and membership changes require the restricted operator procedure.</p>
+<ul>
+  <% @groups.each do |group| %>
+    <li><%= link_to group.name, core_manage_groups_path(group_id: group.id, after: params[:after]) %></li>
+  <% end %>
+</ul>
+<% if @next %>
+  <%= link_to "Next groups", core_manage_groups_path(after: @next) %>
+<% end %>
+<% if @group %>
+  <h2><%= @group.name %> members</h2>
+  <ul>
+    <% @group_users.each do |user| %>
+      <li>#<%= user.id %> <%= user.name %></li>
+    <% end %>
+  </ul>
+  <% if @member_next %>
+    <%= link_to "Next members", core_manage_groups_path(group_id: @group.id, after: params[:after], member_after: @member_next) %>
+  <% end %>
+<% end %>

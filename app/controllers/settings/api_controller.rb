@@ -1,21 +1,6 @@
-class Settings::ApiController < Settings::BaseController
-  before_action :ensure_api_key
+class Settings::ApiController < ApplicationController
+  prepend_before_action { head :gone }
 
-  def show
-  end
-
-  def update
-    @user.set_api_key
-    @user.save
-    redirect_to action: :show
-  end
-
-  private
-
-  def ensure_api_key
-    unless @user.api_key
-      @user.set_api_key
-      @user.save
-    end
-  end
+  def show; end
+  def update; end
 end
