@@ -13,7 +13,7 @@ cleanup() {
     "$podman" stop --time 3 "core-worker-$role-$id" >/dev/null 2>&1 || :
   done
   rm -f "$scratch/ca.pem" "$scratch/ca.key" "$scratch/ca.srl" \
-    "$scratch/request" "$scratch/ext" "$scratch/scan.sockdir/worker.sock" \
+    "$scratch/request" "$scratch/ext" "$scratch/worker-probe.log" "$scratch/scan.sockdir/worker.sock" \
     "$scratch/decode.sockdir/worker.sock" "$scratch/clamd/clamd.sock"
   for role in scan decode; do
     rm -f "$scratch/$role/cert" "$scratch/$role/key" "$scratch/$role/client_ca"
@@ -63,15 +63,36 @@ start_worker() {
 }
 start_worker scan -v "$scratch/clamd:/run/clamd:ro,z"
 start_worker decode
-for attempt in 1 2 3 4 5 6 7 8 9 10; do
-  if [ -S "$scratch/scan.sockdir/worker.sock" ] && [ -S "$scratch/decode.sockdir/worker.sock" ] &&
-      [ -S "$scratch/clamd/clamd.sock" ]; then break; fi
-  if [ "$attempt" -eq 10 ]; then
-    for role in clamd scan decode; do "$podman" logs "core-worker-$role-$id" || :; done
-    exit 1
-  fi
-  sleep 1
-done
+wait_for_workers() {
+  # Cold clamd must load the official database before it can answer a request.
+  # Keep the security/freshness assertions in the live scan below.
+  attempt=0
+  while [ "$attempt" -lt 60 ]; do
+    if [ -S "$scratch/scan.sockdir/worker.sock" ] &&
+       [ -S "$scratch/decode.sockdir/worker.sock" ] &&
+       [ -S "$scratch/clamd/clamd.sock" ] &&
+       "$podman" exec "core-worker-scan-$id" python3 -B -c '
+import sys
+sys.path.insert(0, "/worker")
+from ingestion_worker import clamd
+assert clamd(b"zPING\0") == b"PONG\0"
+' >"$scratch/worker-probe.log" 2>&1; then
+      return
+    fi
+    attempt=$((attempt + 1))
+    sleep 1
+  done
+  echo "Timed out waiting for scan/decode sockets and clamd PING" >&2
+  for socket in "$scratch/scan.sockdir/worker.sock" "$scratch/decode.sockdir/worker.sock" "$scratch/clamd/clamd.sock"; do
+    [ -S "$socket" ] || echo "Missing socket: $socket" >&2
+  done
+  if [ -f "$scratch/worker-probe.log" ]; then cat "$scratch/worker-probe.log" >&2; fi
+  for role in clamd scan decode; do
+    "$podman" logs --tail 60 "core-worker-$role-$id" >&2 || :
+  done
+  return 1
+}
+wait_for_workers
 
 "$podman" run --rm --pull=never --network=none --read-only --cap-drop=all --security-opt=no-new-privileges \
   --userns=keep-id:uid=1000,gid=1000 --user=1000:1000 -v "$scratch/clamd:/run/clamd:ro,z" \
@@ -100,8 +121,5 @@ run_core test/core/ingestion_live.rb
 test ! -S "$scratch/scan.sockdir/worker.sock"
 run_core test/core/ingestion_recovery.rb offline
 start_worker scan -v "$scratch/clamd:/run/clamd:ro,z"
-for attempt in 1 2 3 4 5; do
-  if [ -S "$scratch/scan.sockdir/worker.sock" ]; then break; fi
-  sleep 1
-done
+wait_for_workers
 run_core test/core/ingestion_recovery.rb online

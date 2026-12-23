@@ -3,7 +3,6 @@ name: Core rootless acceptance
   workflow_call:
   push:
     branches: [dev, master, 'integration/*']
-    tags: ['v*']
   pull_request:
     branches: [dev, master, 'integration/*']
   workflow_dispatch:
