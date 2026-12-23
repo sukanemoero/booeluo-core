@@ -1,9 +1,9 @@
 name: Core rootless acceptance
 on:
   push:
-    branches: [dev, 'integration/*']
+    branches: [dev, master, 'integration/*']
   pull_request:
-    branches: [dev, 'integration/*']
+    branches: [dev, master, 'integration/*']
   workflow_dispatch:
 permissions:
   contents: read
@@ -61,3 +61,10 @@ jobs:
           script/core/verify-rootless run --rm --pull=never --network=none --read-only --cap-drop=ALL \
             --security-opt=no-new-privileges --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
             -v "$PWD:/workspace:ro" -w /workspace --entrypoint python3 "$worker" -B /workspace/test/core/ingestion_worker.py
+      - name: Safe rootless diagnostics
+        if: failure()
+        run: |
+          podman version
+          podman ps -a
+          podman network ls
+          podman volume ls
