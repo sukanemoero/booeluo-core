@@ -25,4 +25,11 @@ port=8443
 platform=
 ingestion=1
 render_quadlets "$scratch"
+if [ "${CORE_DB_MODE:-managed}" = external ]; then
+  test ! -e "$scratch/$instance-db.container"
+  if grep -E "^(After|Wants|Network)=$instance-db[.]" "$scratch/$instance-app.container"; then
+    echo "External DB mode must not depend on generated PostgreSQL units" >&2
+    exit 1
+  fi
+fi
 validate_quadlets "$scratch"

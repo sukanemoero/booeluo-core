@@ -11,7 +11,7 @@ disposable PostgreSQL database.
 | Live ingestion | Set `CORE_INGESTION_WORKER_IMAGE`, `CORE_CLAMD_IMAGE`, and `CORE_CLAMD_SIGNATURES` before running `script/core/acceptance`. Use fresh official definitions and a tmpfs `TMPDIR` for fixture keys. |
 | Historical Rails suite | Build the [Containerfile](../../Containerfile) with `--target historical-tests` and the same pinned build arguments. Run `script/core/historical-acceptance TEST_IMAGE POSTGRES_IMAGE`. |
 | Quadlet generation | Run `script/core/verify-quadlets` with a systemd user manager. It verifies generated units without installing them. |
-| API and decoder | The [manual workflow](../../.github/workflows/tests.yml) runs Redocly semantic validation and the isolated Python decoder suite. |
+| API and decoder | The [CI workflow](../../.github/workflows/tests.yml) runs Redocly semantic validation and the isolated Python decoder suite. |
 
 ## Recorded Evidence
 
@@ -56,3 +56,20 @@ similarity search, legacy derivative writers, and Backend scan attestations
 remain disabled. Arbitrary
 provider-specific parameters and a general conditional execution language are
 not implemented.
+
+## OCI image release gate
+
+From a clean checkout of the release commit, review its successful CI run before tagging:
+
+```bash
+gh run list --workflow tests.yml --commit "$(git rev-parse HEAD)" --status success
+# Proceed only after the CI run for HEAD is listed.
+git tag v0.2.0
+git push origin refs/tags/v0.2.0
+```
+
+Release tags and `master` pushes rerun CI before publishing to GHCR.
+The publish run summary and `digests` artifact contain immutable image references.
+Once `sukanemoero/booeluo` exists, optionally set the Actions secret
+`BOOELUO_DISPATCH_TOKEN` with Actions write access there. Its
+`update-images-lock.yml` must accept `source_repository` and `source_run_id`.

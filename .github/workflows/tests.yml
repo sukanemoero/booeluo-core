@@ -1,7 +1,9 @@
 name: Core rootless acceptance
-on:
+'on':
+  workflow_call:
   push:
     branches: [dev, master, 'integration/*']
+    tags: ['v*']
   pull_request:
     branches: [dev, master, 'integration/*']
   workflow_dispatch:
@@ -9,7 +11,7 @@ permissions:
   contents: read
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   core:
@@ -19,16 +21,20 @@ jobs:
       RUBY_IMAGE: docker.io/library/ruby@sha256:f27392919e908fcde59839b4d2f126e520a27a27318266d58c332d4e6c59bdef
       NODE_IMAGE: docker.io/library/node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
       DEBIAN_IMAGE: docker.io/library/debian@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+      CORE_CLAMD_IMAGE: docker.io/clamav/clamav@sha256:ca5bf3e02432df21b3896d62117c6fe1458bc40a509bed8ef82c6e308a2144c4
+      CORE_INGESTION_WORKER_IMAGE: localhost/booeluo/core-ingestion:local
       POSTGRES_IMAGE: docker.io/library/postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Verify exact event commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Prepare rootless Podman and user systemd
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y podman uidmap slirp4netns fuse-overlayfs openssl gnupg openjdk-21-jre-headless
+          sudo apt-get install -y podman uidmap slirp4netns fuse-overlayfs openssl
           uid=$(id -u)
           sudo loginctl enable-linger "$USER"
           sudo systemctl start "user@$uid.service"
@@ -45,26 +51,44 @@ jobs:
       - name: Validate public contract and generated units
         run: |
           script/core/verify-quadlets
+          CORE_DB_MODE=external script/core/verify-quadlets
           script/core/verify-rootless run --rm --pull=never --read-only --cap-drop=ALL \
             --security-opt=no-new-privileges --userns=keep-id --user "$(id -u):$(id -g)" \
             --tmpfs /tmp:rw,nosuid,nodev,size=256m,mode=1777 \
             -e npm_config_cache=/tmp/npm -v "$PWD/docs/core:/spec:ro" -w /spec "$NODE_IMAGE" \
             npx --yes @redocly/cli@2.98.0 lint --extends spec openapi.yml
-      - name: Build and test Core
+      - name: Build Core and ingestion worker
+        run: make build
+      - name: Verify isolated decoder
         run: |
-          script/core/verify-rootless build --pull=never --build-arg "RUBY_IMAGE=$RUBY_IMAGE" --build-arg "NODE_IMAGE=$NODE_IMAGE" -t localhost/core-acceptance:"$GITHUB_SHA" .
-          script/core/acceptance localhost/core-acceptance:"$GITHUB_SHA" "$POSTGRES_IMAGE"
-      - name: Build and verify isolated decoder
-        run: |
-          worker=localhost/core-ingestion-acceptance:"$GITHUB_SHA"
-          script/core/verify-rootless build --pull=never --build-arg "DEBIAN_IMAGE=$DEBIAN_IMAGE" -f deploy/core/ingestion/worker.build -t "$worker" .
           script/core/verify-rootless run --rm --pull=never --network=none --read-only --cap-drop=ALL \
             --security-opt=no-new-privileges --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
-            -v "$PWD:/workspace:ro" -w /workspace --entrypoint python3 "$worker" -B /workspace/test/core/ingestion_worker.py
+            -v "$PWD:/workspace:ro" -w /workspace --entrypoint python3 localhost/booeluo/core-ingestion:local \
+            -B /workspace/test/core/ingestion_worker.py
+      - name: Verify ClamAV 1.5.5 and prepare fresh signatures
+        run: |
+          script/core/verify-rootless pull "$CORE_CLAMD_IMAGE"
+          script/core/verify-rootless run --rm --pull=never --network=none --entrypoint clamd \
+            "$CORE_CLAMD_IMAGE" --version | grep -E '^ClamAV 1\.5\.5([/[:space:]]|$)'
+          signatures=$(mktemp -d "$RUNNER_TEMP/clamav.XXXXXXXX")
+          printf 'DatabaseDirectory /signatures\nDatabaseMirror database.clamav.net\n' > "$signatures/freshclam.conf"
+          script/core/verify-rootless run --rm --pull=never \
+            --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
+            -v "$signatures:/signatures:rw" --entrypoint freshclam "$CORE_CLAMD_IMAGE" \
+            --config-file=/signatures/freshclam.conf
+          echo "CORE_CLAMD_SIGNATURES=$signatures" >> "$GITHUB_ENV"
+      - name: Run Core, ingestion, PostgreSQL and Puma acceptance
+        run: TMPDIR="$XDG_RUNTIME_DIR" make test
       - name: Safe rootless diagnostics
         if: failure()
         run: |
-          podman version
+          set +e
           podman ps -a
           podman network ls
           podman volume ls
+          for container in $(podman ps -aq --filter status=exited); do
+            if [[ "$(podman inspect -f '{{.State.ExitCode}}' "$container")" != 0 ]]; then
+              podman logs --tail 60 "$container" || true
+            fi
+          done
+          true
