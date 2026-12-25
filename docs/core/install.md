@@ -15,6 +15,7 @@ cp deploy/core/core.env.example "$HOME/.config/booeluo-core/core.env"
 | --- | --- | --- |
 | `CORE_DB_MODE` | `managed` | `managed` (local PG18 `/var/lib/postgresql`) or `external` (skips `core-db`) |
 | `CORE_PUBLIC_HOST` | `core.example.invalid` | Must match server cert SAN |
+| `CORE_ALLOWED_HOSTS` | unset | Extra exact `Host` names, comma-separated, e.g. `127.0.0.1,localhost,core.internal`; each needs a server cert SAN. Any other `Host` gets HTTP 403 |
 | `CORE_PORT` | `8443` (or `18444`) | Bound to `127.0.0.1` loopback only |
 | `CORE_DIRECT_INGESTION` | `0` | Set `1` only with ClamAV `1.5.5` + scan/decode workers |
 | `CORE_MAX_UPLOAD_BYTES` | `16777216` | Unified 16 MiB limit (`1048576..67108864`) |
@@ -38,9 +39,14 @@ Place cert files (read-only mount, private keys `0600`):
 make build
 
 # 2) Provision PostgreSQL roles (see deploy/core/provision.sql.example) and run explicit migrations
-#    (using core_migrator role; routine `make up` never runs migrations)
-podman run --rm --pull=never --network=<db-net> -e DATABASE_URL="$MIGRATOR_DB_URL" \
-  -e SECRET_KEY_BASE_DUMMY=1 localhost/booeluo/core:local bundle exec rails db:migrate
+#    (using core_migrator role; routine `make up` never runs migrations).
+#    <migrator-dir> is a separate tmpfs directory with only core_database_url (role core_migrator,
+#    sslmode=verify-full) and the db_ca, db_cert and db_key it references. Keys are 0600.
+#    Works on an empty database without psql. Add -e CORE_DB_MODE=external for external PostgreSQL.
+podman run --rm --pull=never --network=<db-net> --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
+  --read-only --cap-drop=all --security-opt=no-new-privileges \
+  --tmpfs /tmp:mode=1777 --tmpfs /app/tmp:mode=1777 --tmpfs /app/log:mode=1777 \
+  --volume "<migrator-dir>:/run/core:ro,z" localhost/booeluo/core:local --migrate
 
 # 3) Start Core Quadlets
 CORE_PORT=18444 POSTGRES_IMAGE=docker.io/library/postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328 make up
@@ -51,12 +57,14 @@ CORE_PORT=18444 POSTGRES_IMAGE=docker.io/library/postgres@sha256:64c8b0d31e4ab6e
 curl --fail --cacert /path/to/ca.crt --cert /path/to/client.crt --key /path/to/client.key \
   https://127.0.0.1:18444/core/v1/readiness
 ```
+This URL requires `127.0.0.1` in `CORE_ALLOWED_HOSTS`; otherwise use `CORE_PUBLIC_HOST`.
 Expected: HTTP `200` with `{"registry":true,"ingestion":true}` (or `false` when `CORE_DIRECT_INGESTION=0`).
 
 ## 5. Connect to Peer Services
 | Peer | Variable(s) | Example |
 | --- | --- | --- |
-| Security (OIDC) | `CORE_OIDC_ISSUER`, `CORE_OIDC_JWKS_URL`, `CORE_OIDC_API_AUDIENCE`, `CORE_OIDC_API_CLIENTS` | `https://127.0.0.1:18443/realms/booeluo` (`core-api`, `frontend-gateway`) |
+| Security (OIDC) | `CORE_OIDC_ISSUER`, `CORE_OIDC_JWKS_URL`, `CORE_OIDC_API_AUDIENCE`, `CORE_OIDC_API_CLIENTS` | `https://localhost:18443/realms/booeluo`; JWKS on `https://security-keycloak:8443` (`core-api`, `frontend-gateway`) |
+| Security (private CA) | `SSL_CERT_FILE` | `/run/core/oidc_ca`: CA bundle for Security's certificate, placed in the app runtime directory. Without it, Core rejects every token when Security uses a private CA |
 | Execution Delegation | `CORE_OIDC_EXECUTION_AUDIENCE`, `CORE_OIDC_EXECUTION_CLIENTS`, `CORE_EXECUTION_ALLOWED_ACT_SUBS` | `core-execution`, `core-backend-execution`, `spiffe://security.example.internal/workload/backend` |
 
 ## 6. Lifecycle
