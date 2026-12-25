@@ -48,7 +48,8 @@ in the checkout, build context, environment file, or command arguments.
 
 Use separate paths and storage for each instance. The non-secret environment
 file accepts plain `KEY=value` assignments, with `CORE_PUBLIC_HOST` set to
-the DNS name in the Puma server certificate. Omit OIDC settings for independent
+the DNS name in the Puma server certificate. List any other names that peers
+use, such as `127.0.0.1` or a network alias, in `CORE_ALLOWED_HOSTS`. Omit OIDC settings for independent
 operation without centralized sign-in. Readiness depends on registry database
 access; OIDC availability and optional ingestion do not gate it.
 
@@ -141,9 +142,12 @@ migrations, or create keys.
    take an encrypted, consistent backup of PostgreSQL and legacy media.
 2. Restore both in isolation. Verify native IDs, associations, revisions,
    grants, and original and preview digests. Check database sequences.
-3. Run `bundle exec rails db:migrate` with the migration role. Use
-   [db/structure.sql](../../db/structure.sql) only to seed disposable tests,
-   never to overwrite an existing database.
+3. Run the Core image with `--migrate` and the migration role's database
+   material (see [installation](install.md#3-install--start)). It enforces the
+   same verified TLS policy as the runtime. The image has no `psql`, so plain
+   `rails db:migrate` fails on an empty database; `--migrate` seeds an empty one from
+   [db/structure.sql](../../db/structure.sql), refuses a non-empty database
+   without migration history, and otherwise runs only pending migrations.
 4. Test native reads and authorized writes before switching traffic. Keep
    the legacy media mount read-only.
 5. For rollback, retain Core tables and confirm the previous image can read

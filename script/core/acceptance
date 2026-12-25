@@ -35,6 +35,7 @@ for attempt in 1 2 3 4 5 6 7 8 9 10; do
   sleep 1
 done
 db createdb -h /socket -U coretest core_acceptance
+db createdb -h /socket -U coretest core_empty
 db psql -Xq -v ON_ERROR_STOP=1 -h /socket -U coretest -d core_acceptance -f /legacy.sql
 db psql -Xq -v ON_ERROR_STOP=1 -h /socket -U coretest -d core_acceptance -c "
   INSERT INTO users (id, name, name_normalized, password_hash, level)
@@ -58,6 +59,11 @@ db psql -Xq -v ON_ERROR_STOP=1 -h /socket -U coretest -d core_acceptance -c "
     ! touch /app/core-write-probe 2>/dev/null
     bundle check
     bundle exec rails db:migrate
+    if command -v psql; then echo "The runtime image must not need psql" >&2; exit 1; fi
+    for attempt in seed repeat; do
+      DATABASE_URL="postgresql:///core_empty?user=coretest" bundle exec rails core:migrate
+    done
+    sh test/core/runtime_contract.sh
     bundle exec rails runner test/core/acceptance.rb
     bundle exec rails runner test/core/account_operations.rb
     bundle exec rails runner test/core/registry.rb
@@ -73,6 +79,15 @@ if [ -n "${CORE_INGESTION_WORKER_IMAGE:-}" ] || [ -n "${CORE_CLAMD_IMAGE:-}" ] |
 else
   echo "Live ingestion workers not requested (set CORE_INGESTION_WORKER_IMAGE, CORE_CLAMD_IMAGE and CORE_CLAMD_SIGNATURES)."
 fi
+
+schema() {
+  db pg_dump --schema-only -h /socket -U coretest "$1" | grep -Ev '^.(un)?restrict '
+}
+seeded=$(schema core_empty)
+expected=$(schema core_acceptance)
+test -n "$seeded"
+test "$seeded" = "$expected"
+echo "An empty database migrated without psql matches the psql-seeded schema."
 
 legacy_rows() {
   db psql -XAt -v ON_ERROR_STOP=1 -h /socket -U coretest -d "$1" -c "

@@ -3,12 +3,18 @@ set -eu
 
 # Production material is mounted into tmpfs by the operator/host secret agent.
 # Do not attempt key generation, TLS downgrade or automatic migrations.
-for file in core_session_key core_database_url core_tls_cert core_tls_key core_tls_ca; do
+# "--migrate" is the explicit one-shot migrator: database material only, same URL policy.
+material="core_session_key core_database_url core_tls_cert core_tls_key core_tls_ca"
+if [ "${1:-}" = --migrate ]; then
+  [ "$#" -eq 1 ] || { echo "--migrate takes no arguments" >&2; exit 1; }
+  material=core_database_url
+fi
+for file in $material; do
   test -s "/run/core/$file" || { echo "Missing runtime material: $file" >&2; exit 1; }
 done
-test -n "${CORE_PUBLIC_HOST:-}" || { echo "Missing CORE_PUBLIC_HOST" >&2; exit 1; }
+test "${1:-}" = --migrate || test -n "${CORE_PUBLIC_HOST:-}" || { echo "Missing CORE_PUBLIC_HOST" >&2; exit 1; }
 test -z "${MB_DATABASE_URL:-}" || { echo "MB_DATABASE_URL is unsupported in Core runtime" >&2; exit 1; }
-export SECRET_KEY_BASE="$(cat /run/core/core_session_key)"
+[ "${1:-}" = --migrate ] || export SECRET_KEY_BASE="$(cat /run/core/core_session_key)"
 export DATABASE_URL="$(cat /run/core/core_database_url)"
 case "$DATABASE_URL" in
   postgres://*|postgresql://*) ;;
@@ -27,7 +33,8 @@ bundle exec ruby -r uri -e '
   abort "Database URL must require verified TLS" unless config.host &&
     modes == ["verify-full"] && certs.one? && certs.first.start_with?("/run/core/") &&
     File.readable?(certs.first)
-  if ARGV.first == "--validate" || ENV["CORE_RUNTIME_STRICT"] == "1"
+  migrate = ARGV.first == "--migrate"
+  if migrate || ARGV.first == "--validate" || ENV["CORE_RUNTIME_STRICT"] == "1"
     db_mode = ENV.fetch("CORE_DB_MODE", "managed")
     abort "CORE_DB_MODE must be managed or external" unless %w[managed external].include?(db_mode)
     files = %w[sslcert sslkey].map { |option| options.select { |key, _| key == option }.map(&:last) }
@@ -36,9 +43,10 @@ bundle exec ruby -r uri -e '
     abort "Invalid sslrootcert path" unless certs.first.match?(%r{\A/run/core/[a-zA-Z0-9_.-]+\z})
     abort "Unsupported PostgreSQL URL option" unless
       options.all? { |key, _| %w[sslmode sslcert sslkey sslrootcert connect_timeout].include?(key) }
+    role = migrate ? "core_migrator" : "core_runtime"
     if db_mode == "managed"
       abort "Expected core-db with a dedicated database client certificate and key" unless
-        config.host == "core-db" && config.user == "core_runtime" && !config.password &&
+        config.host == "core-db" && config.user == role && !config.password &&
         (config.port.nil? || config.port == 5432) && config.path.match?(%r{\A/[a-zA-Z0-9_-]+\z}) &&
         has_client_cert
     else
@@ -51,9 +59,13 @@ bundle exec ruby -r uri -e '
       key_mode = File.stat(files.last.first).mode & 0777
       abort "Restrict permissions on the PostgreSQL client key to 0400 or 0600" unless [0400, 0600].include?(key_mode)
     end
-    abort "Core session key is too short" if ENV.fetch("SECRET_KEY_BASE").bytesize < 64
+    abort "Core session key is too short" if !migrate && ENV.fetch("SECRET_KEY_BASE").bytesize < 64
   end
 ' -- "$@"
 [ "${1:-}" != --validate ] || exit 0
+if [ "${1:-}" = --migrate ]; then
+  export SECRET_KEY_BASE_DUMMY=1
+  exec bundle exec rails core:migrate
+fi
 export CORE_RUNTIME=1
 exec "$@"

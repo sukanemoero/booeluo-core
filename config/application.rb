@@ -56,7 +56,11 @@ module Moebooru
     config.action_mailer.default_url_options = { host: "#{scheme}#{CONFIG["server_host"]}" }
 
     if ENV["CORE_RUNTIME"] == "1"
-      config.hosts = [ENV.fetch("CORE_PUBLIC_HOST")]
+      # Exact names only: Rails would treat a leading dot as a subdomain wildcard.
+      aliases = ENV["CORE_ALLOWED_HOSTS"].to_s.split(",")
+      raise "Invalid CORE_ALLOWED_HOSTS" unless aliases.all?(/\A[a-zA-Z0-9][a-zA-Z0-9.-]*\z/)
+
+      config.hosts = [ENV.fetch("CORE_PUBLIC_HOST"), *aliases]
     else
       config.middleware.delete ActionDispatch::HostAuthorization
     end
