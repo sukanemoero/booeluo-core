@@ -203,8 +203,18 @@ class CoreRegistryAcceptance < Minitest::Test
     assert_raises(Core::Registry::Stale) { importer.import!(**args, document: changed) }
     invalid = document.deep_dup
     invalid.fetch("revisions").last["dependency_source_revision_id"] = "unknown"
-    assert_raises(ActiveRecord::RecordNotFound) { importer.import!(**args, source: "second-backend", document: invalid) }
+    assert_raises(ActiveRecord::RecordNotFound) do
+      importer.import!(**args, source: "second-backend", document: invalid,
+        credential_refs: { original.id.to_s => "security:approved_import_rollback" })
+    end
     refute Core::RegistryTransfer::ResourceMapping.exists?(source: "second-backend")
+    assert_equal 4, Core::Resource.where(owner_id: @reader.id).count
+
+    # Duplicate approved credential_ref across another source must fail uniquely and roll back atomically.
+    assert_raises(ActiveRecord::RecordNotUnique) do
+      importer.import!(**args, source: "duplicate-cred-backend")
+    end
+    refute Core::RegistryTransfer::ResourceMapping.exists?(source: "duplicate-cred-backend")
     assert_equal 4, Core::Resource.where(owner_id: @reader.id).count
   end
 
