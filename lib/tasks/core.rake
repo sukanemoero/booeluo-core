@@ -43,6 +43,17 @@ namespace :core do
       operate.call { |operator| operator.provision!(name: ENV.fetch("CORE_NATIVE_NAME"), **tuple.call) }
     end
 
+    desc "Provision the initial platform admin account idempotently (first bootstrap only)"
+    task provision_admin: :environment do
+      operate.call do |operator|
+        operator.provision_admin!(
+          name: ENV.fetch("CORE_NATIVE_NAME"),
+          installation_id: ENV.fetch("CORE_INSTALLATION_ID"),
+          **tuple.call
+        )
+      end
+    end
+
     desc "Suspend an account and revoke its Core sessions"
     task :suspend, [:user_id] => :environment do |_, args|
       operate.call { |operator| operator.suspend!(user_id: native_id.call(args)) }

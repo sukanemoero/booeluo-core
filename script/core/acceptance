@@ -70,6 +70,7 @@ db psql -Xq -v ON_ERROR_STOP=1 -h /socket -U coretest -d core_acceptance -c "
     bundle exec rails runner test/core/execution.rb
     bundle exec rails runner test/core/ingestion.rb
     bundle exec rails runner test/core/media_v12.rb
+    bundle exec rails runner test/core/app_plane.rb
     sh test/core/puma_mtls.sh
   '
 

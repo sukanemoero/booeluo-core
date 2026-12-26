@@ -3,14 +3,36 @@ Rails.application.routes.draw do
   get "core/auth/callback" => "core/auth#callback"
   get "up" => "rails/health#show"
   post "core/v1/execution-snapshot" => "core/execution#create"
+  post "core/v1/execution-authorization/check" => "core/execution#check_authorization"
+  get "core/v1/authz-events" => "core/execution#authz_events"
+  get "core/v1/me" => "core/media#me"
+  get "core/v1/ingestions" => "core/media#ingestions"
+  get "core/v1/ingestions/:id" => "core/media#show_ingestion"
   post "core/v1/ingestions" => "core/media#create_ingestion"
+  get "core/v1/posts" => "core/media#posts"
+  get "core/v1/posts/:post_id" => "core/media#show_post",
+    constraints: { post_id: /[1-9][0-9]{0,18}/ }
+  get "core/v1/posts/:post_id/preview" => "core/media#preview",
+    constraints: { post_id: /[1-9][0-9]{0,18}/ }
   get "core/v1/posts/:post_id/original" => "core/media#original",
     constraints: { post_id: /[1-9][0-9]{0,18}/ }
   post "core/v1/posts/:post_id/tags/additive" => "core/media#add_tags",
     constraints: { post_id: /[1-9][0-9]{0,18}/ }
+  get "core/v1/tags" => "core/media#tags"
+  scope "core/v1/admin", controller: "core/admin", defaults: { format: :json } do
+    get "accounts", action: :accounts
+    post "accounts/:user_id/suspend", action: :suspend_account, constraints: { user_id: /[1-9][0-9]{0,10}/ }
+    post "accounts/:user_id/reactivate", action: :reactivate_account, constraints: { user_id: /[1-9][0-9]{0,10}/ }
+    get "groups", action: :groups
+    post "groups", action: :create_group
+    post "groups/:id/members", action: :add_group_member, constraints: { id: /[1-9][0-9]{0,18}/ }
+    delete "groups/:id/members/:user_id", action: :remove_group_member,
+      constraints: { id: /[1-9][0-9]{0,18}/, user_id: /[1-9][0-9]{0,10}/ }
+  end
   scope "core/v1", controller: "core/registry", defaults: { format: :json } do
     get "capabilities", action: :capabilities
     get "readiness", action: :readiness
+    get "principals", action: :principals
     get "resources", action: :index
     post "resources", action: :create
     get "resources/:id", action: :show, constraints: { id: /[1-9][0-9]{0,18}/ }
@@ -22,6 +44,10 @@ Rails.application.routes.draw do
       constraints: { id: /[1-9][0-9]{0,18}/, revision_id: /[1-9][0-9]{0,18}/ }
     post "resources/:id/revisions", action: :revise, constraints: { id: /[1-9][0-9]{0,18}/ }
     post "resources/:id/activation", action: :activate, constraints: { id: /[1-9][0-9]{0,18}/ }
+    post "resources/:id/archive", action: :archive, constraints: { id: /[1-9][0-9]{0,18}/ }
+    get "resources/:id/permissions", action: :permissions, constraints: { id: /[1-9][0-9]{0,18}/ }
+    get "resources/:id/effective-permissions", action: :effective_permissions, constraints: { id: /[1-9][0-9]{0,18}/ }
+    patch "resources/:id/permissions", action: :update_permissions, constraints: { id: /[1-9][0-9]{0,18}/ }
   end
 
   scope "core/manage", controller: "core/management", defaults: { format: :html } do

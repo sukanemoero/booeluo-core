@@ -29,7 +29,9 @@ module Core
     def capabilities
       render json: { version: "1", authentication_configured: Oidc.configured?,
         resource_registry: true, registry_snapshots: true, service_delegation: ExecutionGrant.configured?,
-        ingestion: IngestionGate.available? }
+        ingestion: IngestionGate.available?,
+        registry_bearer_writes: true, registry_acl_api: true,
+        library_api: true, execution_authz_check: true }
     end
 
     def readiness
@@ -94,7 +96,21 @@ module Core
 
     def revision
       graph = resolver.revision!(resource_id, path_id(params[:revision_id]))
-      render json: Snapshot.revision_payload(graph.first, endpoint: true)
+      rev = graph.first
+      if params[:view] == "editor"
+        can_edit = Resource.permitted(@actor, "edit", include_archived: true, authenticated: @authenticated).exists?(id: rev.resource_id) ||
+          Resource.permitted(@actor, "manage", include_archived: true, authenticated: @authenticated).exists?(id: rev.resource_id)
+        raise ActiveRecord::RecordNotFound unless can_edit
+
+        render json: {
+          id: rev.id, resource_id: rev.resource_id, kind: rev.kind,
+          created_at: rev.created_at,
+          settings: RegistryConfig.editor_settings(rev.kind, rev.settings),
+          dependency_id: rev.dependency_id, bindings: Snapshot.bindings(rev)
+        }
+      else
+        render json: Snapshot.revision_payload(rev, endpoint: true)
+      end
     end
 
     def dependencies
@@ -136,17 +152,78 @@ module Core
       render json: summary(resource)
     end
 
+    def archive
+      body = body_params(%w[generation])
+      resource = registry.archive!(resource_id, generation: body["generation"])
+      render json: summary(resource)
+    end
+
+    def permissions
+      render json: registry.permissions_for(resource_id, after: cursor_id)
+    end
+
+    def effective_permissions
+      target = params[:user_id].present? ? path_id(params[:user_id]) : nil
+      render json: registry.effective_permissions_for(resource_id, target_user_id: target)
+    end
+
+    def update_permissions
+      if @bearer_claims && ENV["CORE_EXECUTION_REQUIRE_AAL2"] != "0" && @bearer_claims["acr"] != "aal2"
+        return problem("step_up_required", :forbidden)
+      end
+
+      body = body_params(%w[generation ops])
+      resource = registry.batch_change_grants!(resource_id, generation: body["generation"], ops: body["ops"])
+      render json: summary(resource)
+    end
+
+    def principals
+      query = params[:q].to_s.strip
+      kind = params[:type].to_s
+      if query.match?(/[[:cntrl:]]/) || query.length > 80
+        raise Registry::Invalid
+      end
+
+      items = []
+      if kind.blank? || kind == "user"
+        users = User.joins("INNER JOIN core_accounts ON core_accounts.user_id = users.id")
+          .where("core_accounts.state = 'active'")
+        users = users.where("users.name ILIKE ?", "%#{User.sanitize_sql_like(query)}%") if query.present?
+        users.order("users.id").limit(20).each do |u|
+          items << { type: "user", id: u.id, name: u.name }
+        end
+      end
+      if kind.blank? || kind == "group"
+        groups = Group.all
+        groups = groups.where("name ILIKE ?", "%#{Group.sanitize_sql_like(query)}%") if query.present?
+        groups.order(:id).limit(20).each do |g|
+          items << { type: "group", id: g.id, name: g.name }
+        end
+      end
+      render json: { items: items.first(20) }
+    end
+
     private
 
+    def verify_authenticity_token
+      super unless request.authorization.present?
+    end
+
     def authenticate
+      @bearer_claims = nil
       authorization = request.authorization
       @actor = if authorization.present?
-        # Browser sessions are required for writes; delegated machine writes are
-        # unavailable until Security and Backend agree on the delegation contract.
-        return unauthorized unless request.get? && authorization.match?(/\ABearer [^ ]{1,8192}\z/)
+        return unauthorized unless authorization.match?(/\ABearer [^ ]{1,8192}\z/)
 
-        scope = %w[resolve snapshot].include?(action_name) ? "core.registry.use" : "core.registry.read"
+        scope = if %w[create revise activate archive update_permissions].include?(action_name)
+          "core.registry.write"
+        elsif %w[resolve snapshot].include?(action_name)
+          "core.registry.use"
+        else
+          "core.registry.read"
+        end
         claims = Oidc.new.access_token(authorization.delete_prefix("Bearer "), scope: scope)
+        @bearer_claims = claims
         @authenticated = Identity.verified(claims)
         Identity.user_for(claims)
       else

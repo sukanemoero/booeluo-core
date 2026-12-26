@@ -73,6 +73,54 @@ module Core
       mutate { provisioned_account!(Identity.find_by(issuer: issuer, subject: subject), name) }
     end
 
+    def provision_admin!(name:, issuer:, subject:, installation_id:)
+      mutate do
+        validate_tuple!(issuer, subject)
+        unless installation_id.is_a?(String) && installation_id.match?(/\A[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\z/)
+          raise Invalid, "invalid installation identifier"
+        end
+        raise Invalid, "invalid native name" unless name.is_a?(String) && name.valid_encoding?
+
+        bootstrap = BootstrapState.lock.find_by(id: 1)
+        if bootstrap&.state == "active"
+          if bootstrap.installation_id == installation_id &&
+              bootstrap.admin_issuer == issuer && bootstrap.admin_subject == subject
+            return Account.find(bootstrap.admin_user_id)
+          end
+          raise Conflict, "bootstrap admin is already initialized for a different identity"
+        end
+
+        identity = Identity.find_by(issuer: issuer, subject: subject)
+        if identity
+          account = identity.account
+          BootstrapState.upsert({
+            id: 1, state: "active", installation_id: installation_id,
+            admin_user_id: account.user_id, admin_issuer: issuer,
+            admin_subject: subject, evidence_ref: @evidence_ref,
+            updated_at: Time.current
+          }, unique_by: :id)
+          return account
+        end
+
+        user = User.new(name: name, password_hash: "!", level: User.get_user_level(:admin))
+        raise Invalid, "invalid or unavailable native name" unless user.valid?
+
+        id = User.insert_all!([user.attributes.slice("name", "name_normalized", "password_hash", "level")],
+          returning: %w[id]).rows.first.first
+        User.find(id).set_default_blacklisted_tags
+        account = Account.create!(user_id: id, state: "active")
+        identity = account.identities.create!(issuer: issuer, subject: subject)
+        audit!("provision", account: account, identity: identity)
+        BootstrapState.upsert({
+          id: 1, state: "active", installation_id: installation_id,
+          admin_user_id: account.user_id, admin_issuer: issuer,
+          admin_subject: subject, evidence_ref: @evidence_ref,
+          updated_at: Time.current
+        }, unique_by: :id)
+        account
+      end
+    end
+
     def link!(user_id:, issuer:, subject:)
       mutate do
         validate_tuple!(issuer, subject)
@@ -102,6 +150,7 @@ module Core
         raise Conflict, "account is not active" unless account.state == "active"
 
         revoke_sessions!(account, state: "suspended")
+        AuthzOutboxEvent.emit!("account.suspended", user_id: account.user_id)
         audit!("suspend", account: account)
       end
     end
@@ -113,6 +162,7 @@ module Core
         Identity::Revocation.create!(identity_id: identity.id)
         state = account.identities.linked.exists? ? account.state : "suspended"
         revoke_sessions!(account, state: state)
+        AuthzOutboxEvent.emit!("identity.unlinked", user_id: account.user_id)
         audit!("unlink", account: account, identity: identity)
       end
     end
@@ -157,7 +207,10 @@ module Core
     def remove_member!(group_id:, user_id:)
       change_membership(group_id, user_id) do |group, account|
         removed = group.memberships.where(user_id: account.user_id).delete_all
-        audit!("member_remove", account: account, group: group) if removed == 1
+        if removed == 1
+          AuthzOutboxEvent.emit!("group.member_removed", user_id: account.user_id, group_id: group.id)
+          audit!("member_remove", account: account, group: group)
+        end
       end
     end
 

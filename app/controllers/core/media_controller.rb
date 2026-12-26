@@ -17,6 +17,119 @@ module Core
       render json: { error: { code: "not_found" } }, status: :not_found
     end
 
+    def me
+      authenticate!(scope: "core.library.read")
+      return if performed?
+
+      account = Account.find_by(user_id: @actor.id)
+      group_ids = Membership.where(user_id: @actor.id).pluck(:group_id)
+      groups = group_ids.empty? ? [] : Group.where(id: group_ids).order(:id).map { |g| { id: g.id, name: g.name } }
+      render json: {
+        user_id: @actor.id,
+        name: @actor.name,
+        level: @actor.level,
+        is_admin: @actor.is_admin?,
+        account_state: account&.state || "unknown",
+        groups: groups
+      }
+    end
+
+    def posts
+      authenticate!(scope: "core.library.read")
+      return if performed?
+
+      limit = [[params.fetch(:limit, "40").to_i, 1].max, 100].min
+      after_id = params.fetch(:after, "0").to_i
+      scope = Post.where.not(status: "deleted")
+      scope = scope.where("id < ?", after_id) if after_id > 0
+      rating = params[:rating].to_s
+      scope = scope.where(rating: rating) if %w[s q e].include?(rating)
+      tags_q = params[:tags].to_s.strip
+      if tags_q.present?
+        tags_q.split.first(6).each do |tag|
+          clean = tag.downcase
+          next unless clean.match?(/\A[\p{L}\p{N}_():\-]{1,80}\z/)
+
+          scope = scope.where("cached_tags LIKE ?", "%#{Post.sanitize_sql_like(clean)}%")
+        end
+      end
+      rows = scope.order(id: :desc).limit(limit + 1).to_a
+      visible = rows.select do |post|
+        post.can_be_seen_by?(@actor) &&
+          !((post.is_pending? || post.is_held?) && post.user_id != @actor.id && !@actor.is_janitor_or_higher?)
+      end
+      page = visible.first(limit)
+      render json: {
+        items: page.map { |p| post_json(p) },
+        next: (page.last.id.to_s if visible.length > limit)
+      }
+    end
+
+    def show_post
+      authenticate!(scope: "core.library.read")
+      return if performed?
+
+      post = Post.find(path_id(params[:post_id]))
+      return render json: { error: { code: "not_found" } }, status: :not_found if post.status == "deleted" || !post.can_be_seen_by?(@actor)
+      if (post.is_pending? || post.is_held?) && post.user_id != @actor.id && !@actor.is_janitor_or_higher?
+        return render json: { error: { code: "not_found" } }, status: :not_found
+      end
+
+      render json: post_json(post)
+    end
+
+    def preview
+      authenticate!(scope: "core.library.read")
+      return if performed?
+
+      post = Post.find(path_id(params[:post_id]))
+      return head :not_found if post.status == "deleted" || !post.can_be_seen_by?(@actor)
+      if (post.is_pending? || post.is_held?) && post.user_id != @actor.id && !@actor.is_janitor_or_higher?
+        return head :not_found
+      end
+
+      operation = Ingestion.find_by(post_id: post.id)
+      bytes = operation&.preview
+      return head :not_found unless bytes.present?
+
+      response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+      response.headers["X-Content-Type-Options"] = "nosniff"
+      response.headers["ETag"] = %("sha256:#{operation.preview_sha256}") if operation.preview_sha256.present?
+      send_data bytes, disposition: "inline", type: "image/jpeg", filename: "#{post.md5}-preview.jpg"
+    end
+
+    def tags
+      authenticate!(scope: "core.library.read")
+      return if performed?
+
+      limit = [[params.fetch(:limit, "50").to_i, 1].max, 200].min
+      query = params[:q].to_s.strip
+      scope = Tag.all
+      scope = scope.where("name ILIKE ?", "%#{Tag.sanitize_sql_like(query)}%") if query.present?
+      rows = scope.order(post_count: :desc, name: :asc).limit(limit).to_a
+      render json: {
+        items: rows.map { |t| { id: t.id, name: t.name, tag_type: t.tag_type, post_count: t.post_count } }
+      }
+    end
+
+    def ingestions
+      authenticate!(scope: "core.library.read")
+      return if performed?
+
+      rows = Ingestion.where(user_id: @actor.id).order(created_at: :desc).limit(50).to_a
+      render json: {
+        items: rows.map { |op| ingestion_json(op) }
+      }
+    end
+
+    def show_ingestion
+      authenticate!(scope: "core.library.read")
+      return if performed?
+
+      op = Ingestion.find_by!(id: params[:id], user_id: @actor.id)
+      render json: ingestion_json(op)
+    end
+
     def create_ingestion
       authenticate!(scope: "core.uploads.write")
       return if performed?
@@ -213,6 +326,41 @@ module Core
 
     def tag_digest_for(sorted_tags)
       "sha256:#{Digest::SHA256.hexdigest(sorted_tags.join(' '))}"
+    end
+
+    def post_json(post)
+      sorted_tags = Tag.scan_tags(post.cached_tags.to_s).uniq.sort
+      {
+        id: post.id,
+        md5: post.md5,
+        file_ext: post.file_ext,
+        file_size: post.file_size,
+        width: post.width,
+        height: post.height,
+        rating: post.rating,
+        status: post.status,
+        tags: sorted_tags,
+        tag_digest: tag_digest_for(sorted_tags),
+        score: post.score,
+        author_id: post.user_id,
+        created_at: post.created_at&.utc&.iso8601,
+        preview_url: "/core/v1/posts/#{post.id}/preview",
+        original_url: "/core/v1/posts/#{post.id}/original"
+      }
+    end
+
+    def ingestion_json(op)
+      {
+        ingestion_id: op.id,
+        post_id: op.post_id,
+        sha256: op.sha256,
+        file_size: op.byte_count,
+        content_type: TYPES.fetch(op.file_ext, "application/octet-stream"),
+        status: op.post_id ? "published" : "pending",
+        tags: op.tags,
+        rating: op.rating,
+        created_at: op.created_at&.utc&.iso8601
+      }
     end
   end
 end

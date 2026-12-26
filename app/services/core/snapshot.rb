@@ -9,9 +9,15 @@ module Core
       @authenticated = authenticated
     end
 
-    def active!(resource_id, permission: "use")
+    def active!(resource_id, permission: "use", lock: false)
       active = Resource.where(id: resource_id).select(:active_revision_id)
-      graph!(Revision.where(id: active), permission: permission)
+      roots = Revision.where(id: active)
+      graph = graph!(roots, permission: permission)
+      return graph unless lock
+
+      resource_ids = graph.map(&:resource_id)
+      Resource.where(id: resource_ids).order(:id).lock("FOR SHARE").pluck(:id)
+      Revision.uncached { graph!(roots, permission: permission) }
     end
 
     def revision!(resource_id, revision_id)

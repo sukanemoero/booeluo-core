@@ -3,6 +3,17 @@
 The [OpenAPI specification](openapi.yml) defines the versioned HTTP API.
 The native management UI uses the same account and resource policies.
 
+## Integrated Application Plane Additions
+
+- `GET /core/v1/capabilities` advertises `registry_bearer_writes`, `registry_acl_api`, `library_api`, and `execution_authz_check`.
+- Registry write endpoints (`POST /core/v1/resources`, `POST /core/v1/resources/:id/revisions`, `POST /core/v1/resources/:id/activation`, `POST /core/v1/resources/:id/archive`, `PATCH /core/v1/resources/:id/permissions`) accept scoped Bearer tokens (`core.registry.write`) in addition to browser session + CSRF. `PATCH .../permissions` requires `aal2` when `CORE_EXECUTION_REQUIRE_AAL2 != "0"`.
+- `GET /core/v1/resources/:id/revisions/:revision_id?view=editor` returns the non-secret editable projection (including endpoint/credential/TLS references) only for principals with `edit` or `manage`.
+- Online ACL & directory endpoints: `GET /core/v1/resources/:id/permissions` (`manage`), `GET /core/v1/resources/:id/effective-permissions` (`view` for self, `manage` for another user), `PATCH /core/v1/resources/:id/permissions` (`share` + each exact permission), and `GET /core/v1/principals`.
+- Authorization outbox & live revocation check: `core_authz_outbox` records grant, revoke, archive, suspension, unlink, and group-removal events in the same transaction. `POST /core/v1/execution-authorization/check` checks effective `use` on historic pinned revisions without requiring `active_revision_id == revision_id`. `GET /core/v1/authz-events` streams outbox events to authorized workload peers.
+- Core library APIs: `GET /core/v1/me`, `GET /core/v1/posts`, `GET /core/v1/posts/:post_id`, `GET /core/v1/posts/:post_id/preview`, `GET /core/v1/tags`, `GET /core/v1/ingestions`, `GET /core/v1/ingestions/:id`.
+- Admin account/group APIs (`core.accounts.admin` + native admin + `aal2` on mutations): `GET /core/v1/admin/accounts`, `POST /core/v1/admin/accounts/:user_id/{suspend,reactivate}`, `GET/POST /core/v1/admin/groups`, `POST /core/v1/admin/groups/:id/members`, `DELETE /core/v1/admin/groups/:id/members/:user_id`.
+- First-run admin bootstrap: `Core::AccountOperator#provision_admin!` (`rake core:account:provision_admin`) records singleton `core_bootstrap_state` and refuses to silently bind a different identity.
+
 ## Security and Accounts
 
 Register the exact HTTPS callback `/core/auth/callback` for a public OIDC client.

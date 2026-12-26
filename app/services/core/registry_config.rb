@@ -2,52 +2,105 @@ module Core
   class RegistryConfig
     TOKEN_LIMIT = 1_048_576
     PROVIDERS = %w[openai_compatible openrouter groq litellm ollama vllm custom].freeze
-    CAPABILITIES = %w[chat embeddings image_generation vision speech_to_text text_to_speech].freeze
+    CAPABILITIES = %w[chat embeddings image_generation vision speech_to_text text_to_speech content_rating regions rerank].freeze
     MODALITIES = %w[text image audio video].freeze
-    CONNECTION_FIELDS = %w[provider dialect auth tls_policy_ref credential_version connect_timeout_seconds read_timeout_seconds
-      max_request_bytes capabilities enabled].freeze
-    MODEL_FIELDS = %w[display_name capabilities modalities embedding_dimensions context_window max_output_tokens].freeze
+    SECRET_KEYS = %w[api_key secret password private_key client_key token pem authorization].freeze
+    CONNECTION_FIELDS = %w[
+      schema_version provider dialect auth tls_policy_ref tls_ca_ref tls_client_cert_ref
+      tls_client_key_ref tls_policy_version credential_version endpoint_policy
+      connect_timeout_seconds read_timeout_seconds max_request_bytes rate_limit_rpm
+      max_concurrency budget_usd_daily zero_data_retention routing capabilities enabled
+    ].freeze
+    MODEL_FIELDS = %w[
+      schema_version display_name upstream_revision capabilities modalities embedding_dimensions
+      context_window max_output_tokens default_params pricing vector_space_id
+      preprocessing_version content_rating_contract
+    ].freeze
+    PROFILE_FIELDS = %w[schema_version workflow_contract workflow_version overrides].freeze
     STRATEGY_FIELDS = %w[max_attempts selection retry_backoff_ms max_concurrency budget_tokens].freeze
+    LOOPBACK_HOSTS = %w[127.0.0.1 ::1 localhost].freeze
 
     def self.validate!(kind, settings)
       case kind
       when "connection"
-        fields!(settings, %w[protocol endpoint credential_ref], CONNECTION_FIELDS)
-        endpoint = settings.fetch("endpoint")
-        credential = settings.fetch("credential_ref")
-        invalid! unless settings["protocol"] == "https-json" &&
-          endpoint.is_a?(String) && endpoint.bytesize <= 512 &&
-          credential.is_a?(String) && credential.match?(/\Asecurity:[a-zA-Z0-9_-]{1,96}\z/)
-        HttpsJson.url(endpoint)
+        invalid! unless settings.is_a?(Hash)
+        reject_secret_keys!(settings)
+        protocol = settings["protocol"]
+        if protocol == "http-json"
+          invalid! unless ENV["CORE_ALLOW_LOOPBACK_HTTP"] == "1"
+          fields!(settings, %w[protocol endpoint], CONNECTION_FIELDS)
+          invalid! if settings.key?("credential_ref") || settings.key?("tls_policy_ref") ||
+            settings.key?("tls_ca_ref") || settings.key?("tls_client_cert_ref") || settings.key?("tls_client_key_ref")
+          endpoint = settings.fetch("endpoint")
+          validate_loopback_http!(endpoint)
+        else
+          fields!(settings, %w[protocol endpoint credential_ref], CONNECTION_FIELDS)
+          endpoint = settings.fetch("endpoint")
+          credential = settings.fetch("credential_ref")
+          invalid! unless protocol == "https-json" &&
+            endpoint.is_a?(String) && endpoint.bytesize <= 512 &&
+            credential.is_a?(String) && credential.match?(/\Asecurity:[a-zA-Z0-9_-]{1,96}\z/)
+          HttpsJson.url(endpoint)
+        end
+        optional_integer!(settings, "schema_version", 1..1)
         optional_choice!(settings, "provider", PROVIDERS)
         optional_choice!(settings, "dialect", %w[openai_v1 ollama_native custom_json])
         optional_choice!(settings, "auth", %w[bearer api_key_header])
-        if settings.key?("tls_policy_ref")
-          value = settings["tls_policy_ref"]
-          invalid! unless value.is_a?(String) && value.match?(/\Asecurity:[a-zA-Z0-9_-]{1,96}\z/)
+        optional_choice!(settings, "endpoint_policy", %w[public private_approved])
+        %w[tls_policy_ref tls_ca_ref tls_client_cert_ref tls_client_key_ref].each do |ref_key|
+          if settings.key?(ref_key)
+            value = settings[ref_key]
+            invalid! unless value.is_a?(String) && value.match?(/\Asecurity:[a-zA-Z0-9_-]{1,96}\z/)
+          end
         end
+        has_cert = settings.key?("tls_client_cert_ref")
+        has_key = settings.key?("tls_client_key_ref")
+        invalid! if has_cert != has_key
         optional_integer!(settings, "credential_version", 1..1_000_000)
+        optional_integer!(settings, "tls_policy_version", 1..1_000_000)
         optional_choice!(settings, "enabled", [true, false])
+        optional_choice!(settings, "zero_data_retention", [true, false])
         optional_list!(settings, "capabilities", CAPABILITIES)
         optional_integer!(settings, "max_request_bytes", 1024..16_777_216)
         optional_integer!(settings, "connect_timeout_seconds", 1..30)
         optional_integer!(settings, "read_timeout_seconds", 1..120)
+        optional_integer!(settings, "rate_limit_rpm", 1..100_000)
+        optional_integer!(settings, "max_concurrency", 1..256)
+        optional_number!(settings, "budget_usd_daily", 0..1_000_000)
+        if settings.key?("routing")
+          invalid! unless settings["routing"].is_a?(Hash) && settings["routing"].size <= 16
+          reject_secret_keys!(settings["routing"])
+        end
       when "model"
+        invalid! unless settings.is_a?(Hash)
+        reject_secret_keys!(settings)
         fields!(settings, %w[model_code], MODEL_FIELDS)
+        optional_integer!(settings, "schema_version", 1..1)
         code = settings.fetch("model_code")
         invalid! unless code.is_a?(String) && code.match?(/\A[a-zA-Z0-9_.\/-]{1,120}\z/)
         if settings.key?("display_name")
           name = settings["display_name"]
           invalid! unless name.is_a?(String) && name.length.between?(1, 120) && !name.match?(/[[:cntrl:]]/)
         end
+        optional_string!(settings, "upstream_revision", 1..120)
+        optional_string!(settings, "vector_space_id", 1..120)
+        optional_string!(settings, "preprocessing_version", 1..64)
+        optional_string!(settings, "content_rating_contract", 1..64)
         optional_list!(settings, "capabilities", CAPABILITIES)
         optional_list!(settings, "modalities", MODALITIES)
         optional_integer!(settings, "embedding_dimensions", 1..65_536)
         invalid! if settings["embedding_dimensions"] && !Array(settings["capabilities"]).include?("embeddings")
         optional_integer!(settings, "context_window", 1..TOKEN_LIMIT)
         optional_integer!(settings, "max_output_tokens", 1..settings.fetch("context_window", TOKEN_LIMIT))
+        validate_parameters!(settings["default_params"]) if settings.key?("default_params")
+        validate_pricing!(settings["pricing"]) if settings.key?("pricing")
       when "profile"
-        fields!(settings, [], %w[overrides])
+        invalid! unless settings.is_a?(Hash)
+        reject_secret_keys!(settings)
+        fields!(settings, [], PROFILE_FIELDS)
+        optional_integer!(settings, "schema_version", 1..1)
+        optional_string!(settings, "workflow_contract", 1..64)
+        optional_integer!(settings, "workflow_version", 1..100)
         overrides = settings.fetch("overrides", {})
         validate_parameters!(overrides)
       when "strategy"
@@ -94,18 +147,56 @@ module Core
       case kind
       when "connection"
         # Security policy references and provider credentials only belong in a delegated snapshot.
-        public_fields = ["protocol", *(CONNECTION_FIELDS - %w[tls_policy_ref credential_version])]
+        hidden = %w[tls_policy_ref tls_ca_ref tls_client_cert_ref tls_client_key_ref tls_policy_version credential_version]
+        public_fields = ["protocol", *(CONNECTION_FIELDS - hidden)]
         public_fields << "endpoint" if endpoint
         settings.slice(*public_fields).merge("credential_configured" => settings["credential_ref"].present?)
       when "model"
         settings.slice("model_code", *MODEL_FIELDS)
       when "profile"
-        return {} unless settings["overrides"].is_a?(Hash)
-
-        { "overrides" => settings["overrides"].slice("temperature", "top_p", "max_output_tokens") }
+        result = settings.slice("schema_version", "workflow_contract", "workflow_version")
+        result["overrides"] = settings["overrides"].slice("temperature", "top_p", "max_output_tokens") if settings["overrides"].is_a?(Hash)
+        result
       when "strategy"
         settings.slice("semantics_version", "timeout_seconds", *STRATEGY_FIELDS)
       end
+    end
+
+    def self.editor_settings(kind, settings)
+      validate!(kind, settings)
+      settings.deep_dup
+    end
+
+    def self.reject_secret_keys!(hash)
+      hash.each do |k, v|
+        key = k.to_s.downcase
+        invalid! if SECRET_KEYS.include?(key)
+        reject_secret_keys!(v) if v.is_a?(Hash)
+      end
+    end
+
+    def self.validate_loopback_http!(endpoint)
+      invalid! unless endpoint.is_a?(String) && endpoint.bytesize <= 512
+      uri = URI.parse(endpoint)
+      invalid! unless uri.scheme == "http" && LOOPBACK_HOSTS.include?(uri.hostname) &&
+        uri.userinfo.nil? && uri.query.nil? && uri.fragment.nil?
+    rescue URI::InvalidURIError
+      invalid!
+    end
+
+    def self.validate_pricing!(pricing)
+      fields!(pricing, [], %w[input_per_1m_usd output_per_1m_usd currency provenance])
+      optional_number!(pricing, "input_per_1m_usd", 0..10_000)
+      optional_number!(pricing, "output_per_1m_usd", 0..10_000)
+      optional_string!(pricing, "currency", 3..8)
+      optional_string!(pricing, "provenance", 1..120)
+    end
+
+    def self.optional_string!(settings, key, bounds)
+      return unless settings.key?(key)
+
+      value = settings[key]
+      invalid! unless value.is_a?(String) && bounds.cover?(value.length) && !value.match?(/[[:cntrl:]]/)
     end
 
     def self.fields!(value, required, optional = [])
@@ -144,6 +235,6 @@ module Core
       raise Registry::Invalid, "invalid registry configuration"
     end
 
-    private_class_method :fields!, :optional_choice!, :optional_list!, :optional_integer!, :optional_number!, :integer?, :invalid!
+    private_class_method :fields!, :optional_choice!, :optional_list!, :optional_integer!, :optional_number!, :optional_string!, :validate_pricing!, :validate_loopback_http!, :reject_secret_keys!, :integer?, :invalid!
   end
 end

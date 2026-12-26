@@ -60,7 +60,7 @@ module Core
       raise ActiveRecord::RecordNotFound unless actor&.is_member_or_higher?
 
       ExecutionRedemption.transaction do
-        graph = Snapshot.new(actor, authenticated: Identity.verified(claims)).active!(resource_id)
+        graph = Snapshot.new(actor, authenticated: Identity.verified(claims)).active!(resource_id, lock: true)
         unless graph.first.id == revision_id && graph.first.kind == "strategy"
           raise ActiveRecord::RecordNotFound
         end
@@ -77,6 +77,40 @@ module Core
       end
     rescue ActiveRecord::RecordNotUnique
       raise Replayed
+    end
+
+    def self.authorize_pinned!(subject_issuer:, subject_id:, revision_ids:, job_id:)
+      checked_at = Time.current.utc.iso8601
+      epoch = AuthzOutboxEvent.maximum(:id) || 0
+      unless subject_issuer.is_a?(String) && subject_id.is_a?(String) &&
+          job_id.is_a?(String) && revision_ids.is_a?(Array) &&
+          revision_ids.any? && revision_ids.length <= Snapshot::MAX_REVISIONS &&
+          revision_ids.all? { |id| id.is_a?(Integer) && id > 0 }
+        return { authorized: false, reason: "invalid_request", checked_at: checked_at, authz_epoch: epoch }
+      end
+
+      identity = Identity.linked.find_by(issuer: subject_issuer, subject: subject_id)
+      return { authorized: false, reason: "identity_revoked_or_missing", checked_at: checked_at, authz_epoch: epoch } unless identity
+
+      account = Account.find_by(user_id: identity.user_id)
+      return { authorized: false, reason: "account_inactive", checked_at: checked_at, authz_epoch: epoch } unless account&.state == "active"
+
+      actor = User.find_by(id: identity.user_id)
+      return { authorized: false, reason: "user_inactive", checked_at: checked_at, authz_epoch: epoch } unless actor&.is_member_or_higher?
+
+      # Historic pins are allowed even if a newer revision is active; only check
+      # that every pinned resource is non-archived and actor currently holds 'use'.
+      resource_ids = Revision.where(id: revision_ids.uniq).pluck(:resource_id).uniq
+      if resource_ids.empty?
+        return { authorized: false, reason: "revision_missing", checked_at: checked_at, authz_epoch: epoch }
+      end
+
+      permitted_ids = Resource.permitted(actor, "use").where(id: resource_ids).pluck(:id)
+      unless (resource_ids - permitted_ids).empty?
+        return { authorized: false, reason: "permission_revoked", checked_at: checked_at, authz_epoch: epoch }
+      end
+
+      { authorized: true, reason: "ok", checked_at: checked_at, authz_epoch: epoch }
     end
 
     def self.execution_payload(graph, job_id)
