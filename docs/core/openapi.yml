@@ -94,6 +94,28 @@ paths:
         '200': { $ref: '#/components/responses/Resource' }
         '401': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+    patch:
+      operationId: renameResource
+      description: Generation-checked display-name rename. Requires edit permission and active non-archived resource; bearer scope core.registry.write. Records a rename audit event without creating a revision or altering ownership, credential references, or grants.
+      security: [{ BrowserSession: [], CSRF: [] }, { AccessToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [generation, name]
+              additionalProperties: false
+              properties:
+                generation: { type: integer, minimum: 0 }
+                name: { type: string, minLength: 1, maxLength: 120 }
+      responses:
+        '200': { $ref: '#/components/responses/Resource' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /resources/{id}/resolution:
     parameters:
       - $ref: '#/components/parameters/ResourceId'

@@ -138,6 +138,12 @@ module Core
       render json: summary(resource).merge(draft_revision_id: revision.id), status: :created
     end
 
+    def update
+      body = body_params(%w[generation name])
+      resource = registry.rename!(resource_id, generation: body["generation"], name: body["name"])
+      render json: summary(resource)
+    end
+
     def revise
       body = body_params(%w[generation settings dependency_id bindings])
       resource, revision = registry.revise!(resource_id, generation: body["generation"],
@@ -215,7 +221,7 @@ module Core
       @actor = if authorization.present?
         return unauthorized unless authorization.match?(/\ABearer [^ ]{1,8192}\z/)
 
-        scope = if %w[create revise activate archive update_permissions].include?(action_name)
+        scope = if %w[create update revise activate archive update_permissions].include?(action_name)
           "core.registry.write"
         elsif %w[resolve snapshot].include?(action_name)
           "core.registry.use"

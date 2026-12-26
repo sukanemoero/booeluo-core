@@ -10,8 +10,7 @@ module Core
     end
 
     def create!(name:, kind:, settings:, dependency_id: nil, bindings: [], approved_credential_ref: nil)
-      invalid! unless Resource::KINDS.include?(kind) && name.is_a?(String) &&
-        name.strip == name && name.length.between?(1, 120) && !name.match?(/[[:cntrl:]]/)
+      invalid! unless Resource::KINDS.include?(kind) && valid_name?(name)
 
       with_actor! do
         resource = Resource.create!(owner_id: @actor.id, name: name, kind: kind)
@@ -26,6 +25,16 @@ module Core
         revision = append!(resource, settings, dependency_id, bindings)
         audit!(resource, "create", revision.id)
         [resource, revision]
+      end
+    end
+
+    def rename!(id, generation:, name:)
+      invalid! unless valid_name?(name)
+
+      change!(id, "edit", generation) do |resource|
+        resource.update!(name: name, generation: resource.generation + 1)
+        audit!(resource, "rename")
+        resource
       end
     end
 
@@ -343,6 +352,10 @@ module Core
       raise ActiveRecord::RecordNotFound unless roots.all? { |root| root.kind == kind }
 
       roots
+    end
+
+    def valid_name?(name)
+      name.is_a?(String) && name.strip == name && name.length.between?(1, 120) && !name.match?(/[[:cntrl:]]/)
     end
 
     def positive_id?(value)

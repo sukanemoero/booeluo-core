@@ -36,6 +36,7 @@ Rails.application.routes.draw do
     get "resources", action: :index
     post "resources", action: :create
     get "resources/:id", action: :show, constraints: { id: /[1-9][0-9]{0,18}/ }
+    patch "resources/:id", action: :update, constraints: { id: /[1-9][0-9]{0,18}/ }
     get "resources/:id/resolution", action: :resolve, constraints: { id: /[1-9][0-9]{0,18}/ }
     get "resources/:id/snapshot", action: :snapshot, constraints: { id: /[1-9][0-9]{0,18}/ }
     get "resources/:id/dependencies", action: :dependencies, constraints: { id: /[1-9][0-9]{0,18}/ }

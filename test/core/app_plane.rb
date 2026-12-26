@@ -103,7 +103,62 @@ conn_res, conn_rev = reg.create!(
 owned_cred_ref = conn_rev.settings.fetch("credential_ref")
 reg.activate!(conn_res.id, generation: 0, revision_id: conn_rev.id)
 
-# Grant view + use to member via batch_change_grants!
+# 3b. Generation-checked rename preserves identity, revisions, ownership, credential_ref, and ACL
+rename_conn_res, rename_conn_rev = reg.create!(
+  name: "BeforeRename-#{SecureRandom.hex(3)}",
+  kind: "connection",
+  settings: {
+    "protocol" => "https-json",
+    "endpoint" => "https://api.example.com/v1",
+    "credential_ref" => "security:conn-rename",
+    "capabilities" => ["vision"]
+  }
+)
+rename_cred_ref = rename_conn_rev.settings.fetch("credential_ref")
+reg.activate!(rename_conn_res.id, generation: 0, revision_id: rename_conn_rev.id)
+reg.batch_change_grants!(rename_conn_res.id, generation: 1, ops: [
+  { "action" => "grant", "permission" => "view", "user_id" => member.id },
+  { "action" => "grant", "permission" => "use", "user_id" => member.id }
+])
+rev_count_before = Core::Revision.where(resource_id: rename_conn_res.id).count
+renamed = reg.rename!(rename_conn_res.id, generation: 2, name: "AfterRename")
+assert!(renamed.id == rename_conn_res.id, "rename preserves resource id")
+assert!(renamed.name == "AfterRename", "rename updates display name")
+assert!(renamed.generation == 3, "rename increments generation")
+assert!(renamed.owner_id == owner.id, "rename preserves owner_id")
+assert!(renamed.active_revision_id == rename_conn_rev.id, "rename preserves active_revision_id")
+assert!(Core::Revision.where(resource_id: rename_conn_res.id).count == rev_count_before, "rename does not create a revision")
+assert!(Core::ResourceCredential.find_by!(resource_id: rename_conn_res.id).credential_ref == rename_cred_ref, "rename preserves credential_ref")
+assert!(Core::AuditEvent.exists?(resource_id: rename_conn_res.id, action: "rename", generation: 3, revision_id: nil), "rename records audit event")
+assert!(reg.effective_permissions_for(rename_conn_res.id, target_user_id: member.id)[:effective_permissions].sort == %w[use view], "rename preserves grants")
+
+# Stale generation rejected with no side effects
+assert_raises(Core::Registry::Stale, "stale generation rename rejected") do
+  reg.rename!(rename_conn_res.id, generation: 2, name: "ShouldFailStale")
+end
+assert!(Core::Resource.find(rename_conn_res.id).name == "AfterRename", "stale rename has no side effects")
+
+# Invalid names rejected
+["", "  padded", "padded  ", "bad\nname", "x" * 121].each do |bad_name|
+  assert_raises(Core::Registry::Invalid, "invalid name rejected: #{bad_name.inspect}") do
+    reg.rename!(rename_conn_res.id, generation: 3, name: bad_name)
+  end
+end
+
+# Unauthorized member (view/use only) cannot rename
+member_reg = Core::Registry.new(member)
+assert_raises(ActiveRecord::RecordNotFound, "unauthorized rename denied") do
+  member_reg.rename!(rename_conn_res.id, generation: 3, name: "MemberHijack")
+end
+assert!(Core::Resource.find(rename_conn_res.id).name == "AfterRename", "unauthorized rename has no side effects")
+
+# Archived resource cannot be renamed
+reg.archive!(rename_conn_res.id, generation: 3)
+assert_raises(ActiveRecord::RecordNotFound, "archived rename denied") do
+  reg.rename!(rename_conn_res.id, generation: 4, name: "ArchivedRename")
+end
+
+# 4. Grant view + use to member via batch_change_grants!
 outbox_before = Core::AuthzOutboxEvent.maximum(:id) || 0
 reg.batch_change_grants!(conn_res.id, generation: 1, ops: [
   { "action" => "grant", "permission" => "view", "user_id" => member.id },
