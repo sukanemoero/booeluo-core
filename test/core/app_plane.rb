@@ -83,8 +83,8 @@ ensure
 end
 
 # 3. Bootstrap tables & authz outbox transactional checks
-owner = User.create!(name: "app_plane_owner_#{SecureRandom.hex(3)}", password_hash: "!", level: User.get_user_level(:admin))
-member = User.create!(name: "app_plane_member_#{SecureRandom.hex(3)}", password_hash: "!", level: User.get_user_level(:member))
+owner = User.create!(name: "ap_own_#{SecureRandom.hex(3)}", password_hash: "!", level: User.get_user_level(:admin))
+member = User.create!(name: "ap_mem_#{SecureRandom.hex(3)}", password_hash: "!", level: User.get_user_level(:member))
 Core::Account.create!(user_id: owner.id, state: "active")
 Core::Account.create!(user_id: member.id, state: "active")
 Core::Identity.create!(user_id: member.id, issuer: "https://auth.example.test/realms/booeluo", subject: "sub-#{member.id}")
