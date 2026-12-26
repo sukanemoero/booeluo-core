@@ -100,6 +100,7 @@ conn_res, conn_rev = reg.create!(
     "capabilities" => ["vision"]
   }
 )
+owned_cred_ref = conn_rev.settings.fetch("credential_ref")
 reg.activate!(conn_res.id, generation: 0, revision_id: conn_rev.id)
 
 # Grant view + use to member via batch_change_grants!
@@ -116,7 +117,7 @@ conn_res.reload
 _, conn_rev2 = reg.revise!(conn_res.id, generation: conn_res.generation, settings: {
   "protocol" => "https-json",
   "endpoint" => "https://api2.example.com/v1",
-  "credential_ref" => "security:conn-test",
+  "credential_ref" => owned_cred_ref,
   "capabilities" => ["vision"]
 })
 conn_res.reload
