@@ -66,8 +66,9 @@ class CoreExecutionAcceptance < Minitest::Test
     assert_match(/\Asha256:[0-9a-f]{64}\z/, document.fetch("snapshot_id"))
     assert_equal 32, document.fetch("effective_bindings").first.fetch("effective_parameters").fetch("max_output_tokens")
     assert_equal 0.5, document.fetch("effective_bindings").first.fetch("effective_parameters").fetch("temperature")
-    assert_includes response.body, "security:fixture"
     conn_rev = document.fetch("revisions").find { |r| r.fetch("kind") == "connection" }
+    owned_ref = conn_rev.fetch("settings").fetch("credential_ref")
+    assert_match(/\Asecurity:conn_#{conn_rev.fetch("resource_id")}_[0-9a-f]{24}\z/, owned_ref)
     assert_equal 1, conn_rev.fetch("credential_version")
     assert_equal 1, conn_rev.fetch("settings").fetch("credential_version")
     assert_equal 409, redeem(grant).status
@@ -76,7 +77,8 @@ class CoreExecutionAcceptance < Minitest::Test
     ordinary = @http.get("https://core.invalid/core/v1/resources/#{@strategy.id}/snapshot",
       "HTTP_AUTHORIZATION" => "Bearer #{signed("aud" => "core-api", "scope" => "core.registry.use", "client_id" => "gateway")}")
     assert_equal 200, ordinary.status
-    refute_includes ordinary.body, "security:fixture"
+    refute_includes ordinary.body, owned_ref
+    refute_includes ordinary.body, "credential_ref"
     refute_includes ordinary.body, "https://example.invalid"
     refute_includes ordinary.body, "credential_version"
   end
