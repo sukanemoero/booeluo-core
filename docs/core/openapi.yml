@@ -410,6 +410,10 @@ components:
         generation: { type: integer, minimum: 0 }
         active_revision_id: { type: [integer, 'null'], minimum: 1 }
         archived_at: { type: [string, 'null'], format: date-time }
+        credential_ref:
+          type: string
+          pattern: '^security:[a-zA-Z0-9_-]{1,96}$'
+          description: Immutable Core-allocated credential ownership reference for connection resources (including drafts).
     RevisionInput:
       type: object
       required: [settings]
@@ -558,6 +562,10 @@ components:
             properties:
               id: { type: integer, minimum: 1 }
               resource_id: { type: integer, minimum: 1 }
+              credential_version:
+                type: integer
+                minimum: 1
+                description: Exact pinned OpenBao KV v2 credential version for connection revisions; no implicit version 1 fallback.
               kind: { $ref: '#/components/schemas/Kind' }
               settings: { type: object }
               dependency_id: { type: [integer, 'null'], minimum: 1 }

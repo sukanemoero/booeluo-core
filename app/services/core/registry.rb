@@ -9,15 +9,18 @@ module Core
       @snapshot = Snapshot.new(actor, authenticated: authenticated)
     end
 
-    def create!(name:, kind:, settings:, dependency_id: nil, bindings: [])
+    def create!(name:, kind:, settings:, dependency_id: nil, bindings: [], approved_credential_ref: nil)
       invalid! unless Resource::KINDS.include?(kind) && name.is_a?(String) &&
         name.strip == name && name.length.between?(1, 120) && !name.match?(/[[:cntrl:]]/)
 
       with_actor! do
         resource = Resource.create!(owner_id: @actor.id, name: name, kind: kind)
-        allocated_cred = nil
         if kind == "connection" && settings.is_a?(Hash) && settings["protocol"] != "http-json"
-          allocated_cred = ResourceCredential.allocate_for!(resource, actor_id: @actor.id)
+          allocated_cred = ResourceCredential.allocate_for!(
+            resource,
+            actor_id: @actor.id,
+            approved_ref: approved_credential_ref
+          )
           settings = settings.merge("credential_ref" => allocated_cred.credential_ref)
         end
         revision = append!(resource, settings, dependency_id, bindings)

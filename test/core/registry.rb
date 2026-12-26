@@ -26,7 +26,12 @@ class CoreRegistryAcceptance < Minitest::Test
     assert_raises(Core::Registry::Stale) do
       @registry.activate!(strategy.id, generation: 0, revision_id: selected.id)
     end
-    _, replacement = @registry.revise!(connection.id, generation: 0, settings: connection_settings("replacement"))
+    assert_raises(Core::Registry::Invalid) do
+      @registry.revise!(connection.id, generation: 0, settings: connection_settings("replacement"))
+    end
+    owned_ref = original.settings.fetch("credential_ref")
+    _, replacement = @registry.revise!(connection.id, generation: 0,
+      settings: connection_settings.merge("credential_ref" => owned_ref))
     @registry.activate!(connection.id, generation: 1, revision_id: replacement.id)
     _, replacement_model = @registry.revise!(model.id, generation: 0, settings: { "model_code" => "new" },
       dependency_id: replacement.id)

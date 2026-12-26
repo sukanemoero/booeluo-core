@@ -126,7 +126,8 @@ module Core
           settings: settings, dependency_id: dependency_id, bindings: bindings)
       else
         resource, revision = @registry.create!(name: name, kind: kind,
-          settings: settings, dependency_id: dependency_id, bindings: bindings)
+          settings: settings, dependency_id: dependency_id, bindings: bindings,
+          approved_credential_ref: (credential_ref if kind == "connection"))
         ResourceMapping.create!(source: source, source_resource_id: source_resource_id, resource_id: resource.id)
       end
 
