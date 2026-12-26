@@ -249,7 +249,12 @@ module Core
     end
 
     def summary(resource)
-      resource.as_json(only: [:id, :kind, :name, :generation, :active_revision_id, :archived_at])
+      data = resource.as_json(only: [:id, :kind, :name, :generation, :active_revision_id, :archived_at])
+      if resource.kind == "connection"
+        owned = ResourceCredential.find_by(resource_id: resource.id)
+        data["credential_ref"] = owned.credential_ref if owned
+      end
+      data
     end
 
     def viewable(include_archived: false)

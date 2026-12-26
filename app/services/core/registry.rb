@@ -15,6 +15,11 @@ module Core
 
       with_actor! do
         resource = Resource.create!(owner_id: @actor.id, name: name, kind: kind)
+        allocated_cred = nil
+        if kind == "connection" && settings.is_a?(Hash) && settings["protocol"] != "http-json"
+          allocated_cred = ResourceCredential.allocate_for!(resource, actor_id: @actor.id)
+          settings = settings.merge("credential_ref" => allocated_cred.credential_ref)
+        end
         revision = append!(resource, settings, dependency_id, bindings)
         audit!(resource, "create", revision.id)
         [resource, revision]
@@ -24,6 +29,14 @@ module Core
     def revise!(id, generation:, settings:, dependency_id: nil, bindings: [])
       change!(id, "edit", generation) do |resource|
         permission = permitted("edit").where(id: resource.id)
+        if resource.kind == "connection" && settings.is_a?(Hash) && settings["protocol"] != "http-json"
+          owned = ResourceCredential.find_by(resource_id: resource.id) ||
+            ResourceCredential.allocate_for!(resource, actor_id: @actor.id)
+          if settings.key?("credential_ref") && settings["credential_ref"] != owned.credential_ref
+            invalid!
+          end
+          settings = settings.merge("credential_ref" => owned.credential_ref)
+        end
         revision = append!(resource, settings, dependency_id, bindings, requiring: permission)
         resource.update!(generation: resource.generation + 1)
         audit!(resource, "revise", revision.id)

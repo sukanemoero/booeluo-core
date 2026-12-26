@@ -120,9 +120,18 @@ module Core
         entry = { id: revision.id, resource_id: revision.resource_id, kind: revision.kind,
           settings: settings, dependency_id: revision.dependency_id, bindings: Snapshot.bindings(revision) }
         if revision.kind == "connection"
-          cred_ver = (settings["credential_version"] || revision.try(:credential_version) || 1).to_i
-          settings["credential_version"] = cred_ver
-          entry[:credential_version] = cred_ver
+          cred_ver = settings["credential_version"] || revision.try(:credential_version)
+          if settings["protocol"] != "http-json" && settings["credential_ref"].present?
+            raise Registry::Invalid, "missing pinned credential_version" if cred_ver.nil? || cred_ver.to_i < 1
+
+            cred_ver = cred_ver.to_i
+            settings["credential_version"] = cred_ver
+            entry[:credential_version] = cred_ver
+          elsif cred_ver
+            cred_ver = cred_ver.to_i
+            settings["credential_version"] = cred_ver
+            entry[:credential_version] = cred_ver
+          end
         end
         entry
       end
@@ -130,8 +139,13 @@ module Core
       by_id = revisions.index_by { |revision| revision.fetch(:id) }
       effective_bindings = profile.fetch(:bindings).map do |binding|
         model = by_id.fetch(binding.fetch("model_revision_id"))
-        parameters = model.fetch(:settings).slice("max_output_tokens")
-          .merge(profile.fetch(:settings).fetch("overrides", {})).merge(binding.fetch("overrides", {}))
+        model_settings = model.fetch(:settings)
+        # Precedence: model defaults -> model max_output_tokens -> profile overrides -> binding overrides
+        model_defaults = (model_settings["default_params"].is_a?(Hash) ? model_settings["default_params"] : {}).dup
+        model_defaults = model_defaults.merge(model_settings.slice("max_output_tokens"))
+        parameters = model_defaults
+          .merge(profile.fetch(:settings).fetch("overrides", {}))
+          .merge(binding.fetch("overrides", {}))
         binding.merge("effective_parameters" => parameters)
       end
       document = { schema_version: 1, strategy_resource_id: root.resource_id, strategy_revision_id: root.id,
