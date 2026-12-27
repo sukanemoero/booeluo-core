@@ -93,6 +93,33 @@ class CoreMediaV12Acceptance < Minitest::Test
     assert_equal 200, replay.status
     assert_equal post_id, JSON.parse(replay.body).fetch("post_id")
 
+    # Lookup is scoped to the caller and the exact original idempotency key.
+    assert_equal "ing-001", created.fetch("idempotency_key")
+    lookup = @http.get("https://core.invalid/core/v1/ingestions?idempotency_key=ing-001",
+      "HTTP_AUTHORIZATION" => "Bearer #{read_token}")
+    assert_equal 200, lookup.status
+    items = JSON.parse(lookup.body).fetch("items")
+    assert_equal 1, items.size
+    assert_equal "ing-001", items.first.fetch("idempotency_key")
+    assert_equal post_id, items.first.fetch("post_id")
+    assert_equal "published", items.first.fetch("status")
+    missing = @http.get("https://core.invalid/core/v1/ingestions?idempotency_key=missing-key",
+      "HTTP_AUTHORIZATION" => "Bearer #{read_token}")
+    assert_empty JSON.parse(missing.body).fetch("items")
+    malformed = @http.get("https://core.invalid/core/v1/ingestions?idempotency_key%5B%5D=ing-001",
+      "HTTP_AUTHORIZATION" => "Bearer #{read_token}")
+    assert_equal 400, malformed.status
+    operator = Core::AccountOperator.new(operator_ref: "synthetic", evidence_ref: "media:other")
+    operator.provision!(name: "media_other", issuer: @issuer, subject: "media-other-sub")
+    other = @http.get("https://core.invalid/core/v1/ingestions?idempotency_key=ing-001",
+      "HTTP_AUTHORIZATION" => "Bearer #{api_token("core.library.read", subject: "media-other-sub")}")
+    assert_equal 200, other.status
+    assert_empty JSON.parse(other.body).fetch("items")
+    history = @http.get("https://core.invalid/core/v1/ingestions",
+      "HTTP_AUTHORIZATION" => "Bearer #{read_token}")
+    refute_includes history.body, "request_key"
+    refute_includes history.body, "ing-001"
+
     # 3) Oversized upload (> CORE_MAX_UPLOAD_BYTES) returns 413
     big_body = multipart_body(boundary, PNG + ("\x00" * 1_048_576), tags: "big", rating: "safe")
     too_big = @http.post("https://core.invalid/core/v1/ingestions",
@@ -195,10 +222,10 @@ class CoreMediaV12Acceptance < Minitest::Test
 
   private
 
-  def api_token(scope)
+  def api_token(scope, subject: "media-sub")
     now = Time.now.to_i
     JWT.encode({
-      "iss" => @issuer, "sub" => "media-sub", "aud" => "core-api",
+      "iss" => @issuer, "sub" => subject, "aud" => "core-api",
       "iat" => now, "exp" => now + 120, "jti" => SecureRandom.uuid,
       "client_id" => "frontend-gateway", "scope" => "openid #{scope}"
     }, @key, "RS256", kid: "media-kid", typ: "at+jwt")

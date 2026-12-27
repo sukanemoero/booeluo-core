@@ -209,6 +209,19 @@ paths:
         '409': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
   /ingestions:
+    get:
+      operationId: listCoreIngestions
+      description: List recent ingestions owned by the authenticated account, or reconcile the exact caller-supplied idempotency key without exposing stored key hashes. A pending receipt is not proof of publication.
+      security: [{ AccessToken: [] }, { BrowserSession: [] }]
+      parameters:
+        - name: idempotency_key
+          in: query
+          required: false
+          schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[a-zA-Z0-9._:-]{1,128}$' }
+      responses:
+        '200': { description: Owned receipts (at most one for exact key lookup) }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
     post:
       operationId: createCoreIngestion
       description: Submit an image (up to CORE_MAX_UPLOAD_BYTES, default 16 MiB) through the mandatory ClamAV + isolated Pillow decode gate.

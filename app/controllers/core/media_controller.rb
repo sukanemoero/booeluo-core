@@ -116,7 +116,19 @@ module Core
       authenticate!(scope: "core.library.read")
       return if performed?
 
-      rows = Ingestion.where(user_id: @actor.id).order(created_at: :desc).limit(50).to_a
+      scope = Ingestion.where(user_id: @actor.id)
+      # Reconcile an uncertain response by the caller's exact key, not by
+      # scanning a bounded history page or exposing stored request-key hashes.
+      if params.key?(:idempotency_key)
+        key = params[:idempotency_key]
+        unless key.is_a?(String) && key.match?(/\A[a-zA-Z0-9._:-]{1,128}\z/)
+          return render json: { error: { code: "invalid_idempotency_key" } }, status: :bad_request
+        end
+        op = scope.find_by(request_key: Digest::SHA256.hexdigest("key:#{key}"))
+        return render json: { items: op ? [ingestion_json(op).merge(idempotency_key: key)] : [] }
+      end
+
+      rows = scope.order(created_at: :desc).limit(50).to_a
       render json: {
         items: rows.map { |op| ingestion_json(op) }
       }
@@ -154,6 +166,7 @@ module Core
       post = operation.post
       render json: {
         ingestion_id: operation.id,
+        idempotency_key: idem_key,
         post_id: post.id,
         md5: post.md5,
         sha256: operation.sha256,
