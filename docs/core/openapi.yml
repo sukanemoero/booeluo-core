@@ -465,7 +465,7 @@ components:
               required: [model_code]
               additionalProperties: false
               properties:
-                model_code: { type: string, minLength: 1, maxLength: 120, pattern: '^[a-zA-Z0-9_./:-]{1,120}
+                model_code: { type: string, minLength: 1, maxLength: 120, pattern: '^[a-zA-Z0-9_./:-]{1,120}$' }
                 display_name: { type: string, minLength: 1, maxLength: 120 }
                 capabilities: { type: array, items: { type: string, enum: [chat, embeddings, image_generation, vision, speech_to_text, text_to_speech, content_rating, regions, rerank] } }
                 modalities: { type: array, items: { type: string, enum: [text, image, audio, video] } }
@@ -576,135 +576,6 @@ components:
     Capabilities:
       type: array
       maxItems: 9
-      uniqueItems: true
-      items:
-        type: string
-        enum: [chat, embeddings, image_generation, vision, speech_to_text, text_to_speech, content_rating, regions, rerank]
-    ExecutionSnapshot:
-      type: object
-      required: [schema_version, strategy_resource_id, strategy_revision_id, job_id, snapshot_id, precedence, revisions, effective_bindings]
-      properties:
-        schema_version: { type: integer, const: 1 }
-        strategy_resource_id: { type: integer, minimum: 1 }
-        strategy_revision_id: { type: integer, minimum: 1 }
-        job_id: { type: string }
-        snapshot_id: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
-        precedence: { type: array, items: { type: string } }
-        effective_bindings:
-          type: array
-          maxItems: 16
-          items:
-            type: object
-            required: [model_revision_id, role, priority, effective_parameters]
-            properties:
-              model_revision_id: { type: integer, minimum: 1 }
-              role: { type: string }
-              priority: { type: integer, minimum: 0 }
-              required: { type: boolean, default: true }
-              overrides: { $ref: '#/components/schemas/Parameters' }
-              effective_parameters: { $ref: '#/components/schemas/Parameters' }
-        revisions:
-          type: array
-          maxItems: 34
-          items:
-            type: object
-            required: [id, resource_id, kind, settings, dependency_id, bindings]
-            properties:
-              id: { type: integer, minimum: 1 }
-              resource_id: { type: integer, minimum: 1 }
-              credential_version:
-                type: integer
-                minimum: 1
-                description: Exact pinned OpenBao KV v2 credential version for connection revisions; no implicit version 1 fallback.
-              kind: { $ref: '#/components/schemas/Kind' }
-              settings: { type: object }
-              dependency_id: { type: [integer, 'null'], minimum: 1 }
-              bindings: { type: array, maxItems: 16, items: { $ref: '#/components/schemas/Binding' } }
- }
-                display_name: { type: string, minLength: 1, maxLength: 120 }
-                capabilities: { type: array, items: { type: string, enum: [chat, embeddings, image_generation, vision, speech_to_text, text_to_speech, content_rating, regions, rerank] } }
-                modalities: { type: array, items: { type: string, enum: [text, image, audio, video] } }
-                embedding_dimensions: { type: integer, minimum: 1, maximum: 65536 }
-                context_window: { type: integer, minimum: 1, maximum: 1048576 }
-                max_output_tokens: { type: integer, minimum: 1, maximum: 1048576 }
-            - type: object
-              additionalProperties: false
-              properties:
-                overrides:
-                  type: object
-                  additionalProperties: false
-                  properties:
-                    temperature: { type: number, minimum: 0, maximum: 2 }
-                    top_p: { type: number, exclusiveMinimum: 0, maximum: 1 }
-                    max_output_tokens: { type: integer, minimum: 1, maximum: 1048576 }
-            - type: object
-              required: [semantics_version, timeout_seconds]
-              additionalProperties: false
-              properties:
-                semantics_version: { const: 1 }
-                timeout_seconds: { type: integer, minimum: 1, maximum: 120 }
-                max_attempts: { type: integer, minimum: 1, maximum: 5 }
-                retry_backoff_ms: { type: integer, minimum: 0, maximum: 60000 }
-                max_concurrency: { type: integer, minimum: 1, maximum: 16 }
-                budget_tokens: { type: integer, minimum: 1, maximum: 1048576 }
-                selection: { type: string, enum: [ordered, primary_only] }
-        dependency_id:
-          description: Connection revision for models, profile revision for strategies
-          type: [integer, 'null']
-          minimum: 1
-        bindings:
-          description: Required for profiles only (1–16 entries). Other kinds require an empty or missing list.
-          type: array
-          maxItems: 16
-          items: { $ref: '#/components/schemas/Binding' }
-    RegistrySnapshot:
-      type: object
-      required: [resource_id, revision_id, kind, revisions]
-      properties:
-        resource_id: { type: integer, minimum: 1 }
-        revision_id: { type: integer, minimum: 1 }
-        kind: { $ref: '#/components/schemas/Kind' }
-        revisions:
-          type: array
-          maxItems: 34
-          items: { $ref: '#/components/schemas/RegistryRevision' }
-    RevisionSummary:
-      type: object
-      required: [id, resource_id, kind, created_at]
-      properties:
-        id: { type: integer, minimum: 1 }
-        resource_id: { type: integer, minimum: 1 }
-        kind: { $ref: '#/components/schemas/Kind' }
-        created_at: { type: string, format: date-time }
-    RegistryRevision:
-      allOf:
-        - $ref: '#/components/schemas/RevisionSummary'
-        - type: object
-          required: [settings, dependency_id, bindings]
-          properties:
-            settings: { type: object }
-            dependency_id: { type: [integer, 'null'], minimum: 1 }
-            bindings: { type: array, maxItems: 16, items: { $ref: '#/components/schemas/Binding' } }
-    Binding:
-      type: object
-      required: [model_revision_id, role, priority]
-      additionalProperties: false
-      properties:
-        model_revision_id: { type: integer, minimum: 1 }
-        role: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$' }
-        priority: { type: integer, minimum: 0, maximum: 1000 }
-        required: { type: boolean, default: true }
-        overrides: { $ref: '#/components/schemas/Parameters' }
-    Parameters:
-      type: object
-      additionalProperties: false
-      properties:
-        temperature: { type: number, minimum: 0, maximum: 2 }
-        top_p: { type: number, exclusiveMinimum: 0, maximum: 1 }
-        max_output_tokens: { type: integer, minimum: 1, maximum: 1048576 }
-    Capabilities:
-      type: array
-      maxItems: 6
       uniqueItems: true
       items:
         type: string
