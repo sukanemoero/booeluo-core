@@ -61,7 +61,7 @@ module Core
 
       ExecutionRedemption.transaction do
         graph = Snapshot.new(actor, authenticated: Identity.verified(claims)).active!(resource_id, lock: true)
-        unless graph.first.id == revision_id && graph.first.kind == "strategy"
+        unless graph.first.id == revision_id && %w[profile strategy].include?(graph.first.kind)
           raise ActiveRecord::RecordNotFound
         end
 
@@ -100,10 +100,11 @@ module Core
 
       # Historic pins are allowed even if a newer revision is active; only check
       # that every pinned resource is non-archived and actor currently holds 'use'.
-      resource_ids = Revision.where(id: revision_ids.uniq).pluck(:resource_id).uniq
-      if resource_ids.empty?
+      pinned = Revision.where(id: revision_ids.uniq).pluck(:id, :resource_id)
+      if pinned.length != revision_ids.uniq.length
         return { authorized: false, reason: "revision_missing", checked_at: checked_at, authz_epoch: epoch }
       end
+      resource_ids = pinned.map(&:last).uniq
 
       permitted_ids = Resource.permitted(actor, "use").where(id: resource_ids).pluck(:id)
       unless (resource_ids - permitted_ids).empty?
@@ -135,7 +136,9 @@ module Core
         end
         entry
       end
-      profile = revisions.find { |revision| revision.fetch(:id) == root.dependency_id }
+      profile_id = root.kind == "profile" ? root.id : root.dependency_id
+      profile = revisions.find { |revision| revision.fetch(:id) == profile_id && revision.fetch(:kind) == "profile" }
+      raise Registry::Invalid, "missing execution profile" unless profile
       by_id = revisions.index_by { |revision| revision.fetch(:id) }
       effective_bindings = profile.fetch(:bindings).map do |binding|
         model = by_id.fetch(binding.fetch("model_revision_id"))
@@ -148,10 +151,17 @@ module Core
           .merge(binding.fetch("overrides", {}))
         binding.merge("effective_parameters" => parameters)
       end
-      document = { schema_version: 1, strategy_resource_id: root.resource_id, strategy_revision_id: root.id,
+      # Keep the historical strategy wire representation (and fingerprint)
+      # unchanged. A direct profile uses explicit, versioned root identity.
+      identity = if root.kind == "profile"
+        { schema_version: 2, root_kind: "profile", root_resource_id: root.resource_id, root_revision_id: root.id }
+      else
+        { schema_version: 1, strategy_resource_id: root.resource_id, strategy_revision_id: root.id }
+      end
+      document = identity.merge(
         effective_bindings: effective_bindings,
         precedence: ["connection_transport", "model_parameters", "profile_overrides", "binding_overrides"],
-        revisions: revisions }
+        revisions: revisions)
       id = Digest::SHA256.hexdigest(JSON.generate(canonical(document)))
       document.merge(snapshot_id: "sha256:#{id}", job_id: job_id)
     end

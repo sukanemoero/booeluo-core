@@ -32,10 +32,12 @@ class CoreExecutionAcceptance < Minitest::Test
     _, model = @registry.create!(name: "Model", kind: "model", dependency_id: connection.id,
       settings: { "model_code" => "fixture", "display_name" => "Fixture", "capabilities" => ["chat"],
         "modalities" => ["text"], "context_window" => 256, "max_output_tokens" => 128 })
-    _, profile = @registry.create!(name: "Profile", kind: "profile",
+    @profile, profile = @registry.create!(name: "Profile", kind: "profile",
       settings: { "overrides" => { "temperature" => 0.5, "max_output_tokens" => 64 } },
       bindings: [{ "model_revision_id" => model.id, "role" => "primary", "priority" => 0,
         "overrides" => { "max_output_tokens" => 32 } }])
+    @profile_revision = profile
+    @registry.activate!(@profile.id, generation: 0, revision_id: profile.id)
     @strategy, @revision = @registry.create!(name: "Strategy", kind: "strategy", dependency_id: profile.id,
       settings: { "semantics_version" => 1, "timeout_seconds" => 20, "max_attempts" => 2, "budget_tokens" => 256 })
     @registry.activate!(@strategy.id, generation: 0, revision_id: @revision.id)
@@ -81,6 +83,37 @@ class CoreExecutionAcceptance < Minitest::Test
     refute_includes ordinary.body, "credential_ref"
     refute_includes ordinary.body, "https://example.invalid"
     refute_includes ordinary.body, "credential_version"
+  end
+
+  def test_execution_redeems_direct_profile_without_synthetic_strategy
+    claims = { "core_resource_id" => @profile.id, "core_revision_id" => @profile_revision.id }
+    grant = signed(claims)
+    response = redeem(grant)
+    assert_equal 200, response.status
+    document = JSON.parse(response.body)
+    assert_equal 2, document.fetch("schema_version")
+    assert_equal "profile", document.fetch("root_kind")
+    assert_equal @profile.id, document.fetch("root_resource_id")
+    assert_equal @profile_revision.id, document.fetch("root_revision_id")
+    refute document.key?("strategy_resource_id")
+    refute document.key?("strategy_revision_id")
+    assert_equal %w[connection model profile], document.fetch("revisions").map { |r| r.fetch("kind") }.sort
+    params = document.fetch("effective_bindings").first.fetch("effective_parameters")
+    assert_equal 0.5, params.fetch("temperature")
+    assert_equal 32, params.fetch("max_output_tokens")
+    assert_equal 409, redeem(grant).status
+    assert_equal 404, redeem(signed(claims.merge("sub" => "other", "jti" => "other-profile"))).status
+    assert_equal 404, redeem(signed(claims.merge("core_revision_id" => @revision.id, "jti" => "wrong-pin"))).status
+
+    # A partially missing set of pins must not pass the live dispatch gate.
+    ids = document.fetch("revisions").map { |r| r.fetch("id") }
+    valid = Core::ExecutionGrant.authorize_pinned!(subject_issuer: @issuer, subject_id: "owner",
+      revision_ids: ids, job_id: "job:123")
+    assert_equal true, valid.fetch(:authorized)
+    missing = Core::ExecutionGrant.authorize_pinned!(subject_issuer: @issuer, subject_id: "owner",
+      revision_ids: ids + [Core::Revision.maximum(:id) + 100], job_id: "job:123")
+    assert_equal false, missing.fetch(:authorized)
+    assert_equal "revision_missing", missing.fetch(:reason)
   end
 
   def test_execution_rejects_wrong_scope_audience_client_resource_and_actor

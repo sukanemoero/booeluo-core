@@ -582,11 +582,31 @@ components:
         enum: [chat, embeddings, image_generation, vision, speech_to_text, text_to_speech, content_rating, regions, rerank]
     ExecutionSnapshot:
       type: object
-      required: [schema_version, strategy_resource_id, strategy_revision_id, job_id, snapshot_id, precedence, revisions, effective_bindings]
+      description: Immutable authorized execution graph. Schema 1 retains the historical Strategy root; schema 2 supports direct Profile execution.
+      required: [schema_version, job_id, snapshot_id, precedence, revisions, effective_bindings]
+      oneOf:
+        - required: [strategy_resource_id, strategy_revision_id]
+          properties:
+            schema_version: { const: 1 }
+          not:
+            anyOf:
+              - required: [root_kind]
+              - required: [root_resource_id]
+              - required: [root_revision_id]
+        - required: [root_kind, root_resource_id, root_revision_id]
+          properties:
+            schema_version: { const: 2 }
+          not:
+            anyOf:
+              - required: [strategy_resource_id]
+              - required: [strategy_revision_id]
       properties:
-        schema_version: { type: integer, const: 1 }
+        schema_version: { type: integer, enum: [1, 2] }
         strategy_resource_id: { type: integer, minimum: 1 }
         strategy_revision_id: { type: integer, minimum: 1 }
+        root_kind: { type: string, const: profile }
+        root_resource_id: { type: integer, minimum: 1 }
+        root_revision_id: { type: integer, minimum: 1 }
         job_id: { type: string }
         snapshot_id: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
         precedence: { type: array, items: { type: string } }
