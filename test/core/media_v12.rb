@@ -137,6 +137,29 @@ class CoreMediaV12Acceptance < Minitest::Test
     assert_equal "nosniff", orig["X-Content-Type-Options"]
     assert_equal Digest::SHA256.hexdigest(PNG), orig["X-Booeluo-SHA256"]
 
+    # The immutable native source descriptor is owner-only, does not carry
+    # image bytes, and is not a publication or provider-transfer operation.
+    source_url = "https://core.invalid/core/v1/posts/#{post_id}/analysis-source"
+    manifest = @http.get(source_url, "HTTP_AUTHORIZATION" => "Bearer #{read_token}")
+    assert_equal 200, manifest.status, manifest.body
+    source = JSON.parse(manifest.body)
+    assert_equal %w[content_type file_size ingestion_id md5 media_revision post_id schema_version sha256 verified_at], source.keys.sort
+    assert_equal 1, source.fetch("schema_version")
+    assert_equal 1, source.fetch("media_revision")
+    assert_equal post_id, source.fetch("post_id")
+    assert_equal created.fetch("ingestion_id"), source.fetch("ingestion_id")
+    assert_equal Digest::SHA256.hexdigest(PNG), source.fetch("sha256")
+    assert_equal Digest::MD5.hexdigest(PNG), source.fetch("md5")
+    assert_equal PNG.bytesize, source.fetch("file_size")
+    assert_equal "image/png", source.fetch("content_type")
+    assert_equal Core::Ingestion.find(source.fetch("ingestion_id")).verified_at.utc.iso8601(6), source.fetch("verified_at")
+    assert_includes manifest["Cache-Control"], "no-store"
+    assert_equal 401, @http.get(source_url).status
+    assert_equal 401, @http.get(source_url, "HTTP_AUTHORIZATION" => "Bearer #{upload_token}").status
+    assert_equal 404, @http.get(source_url,
+      "HTTP_AUTHORIZATION" => "Bearer #{api_token("core.library.read", subject: "media-other-sub")}").status
+    assert_equal %w[scan decode scan], @calls
+
     # Wrong scope rejected
     assert_equal 401, @http.get("https://core.invalid/core/v1/posts/#{post_id}/original",
       "HTTP_AUTHORIZATION" => "Bearer #{upload_token}").status
@@ -179,8 +202,9 @@ class CoreMediaV12Acceptance < Minitest::Test
     assert_equal 200, wb_replay.status
     assert_equal wb_json.fetch("tag_digest"), JSON.parse(wb_replay.body).fetch("tag_digest")
 
-    # Deleted post returns 404 on /original
+    # Deleted post returns 404 on /original and /analysis-source
     Post.where(id: post_id).update_all(status: "deleted")
+    assert_equal 404, @http.get(source_url, "HTTP_AUTHORIZATION" => "Bearer #{read_token}").status
     assert_equal 404, @http.get("https://core.invalid/core/v1/posts/#{post_id}/original",
       "HTTP_AUTHORIZATION" => "Bearer #{read_token}").status
   end

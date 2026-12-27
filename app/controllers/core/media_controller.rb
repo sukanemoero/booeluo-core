@@ -190,6 +190,35 @@ module Core
       render json: { error: { code: "ingestion_unavailable" } }, status: :service_unavailable
     end
 
+    # The ingestion publication guard makes the original bytes, SHA-256
+    # and native media fields immutable. This owner-scoped manifest is a
+    # verified source descriptor, NOT consent to transfer or a worker grant.
+    # Select metadata only: no original/preview bytes leave Core here.
+    def analysis_source
+      raise Oidc::Error unless bearer_request?
+      authenticate!(scope: "core.library.read")
+      return if performed?
+
+      post = Post.find(path_id(params[:post_id]))
+      unless post.user_id == @actor.id && %w[active pending].include?(post.status) &&
+          !post.is_held? && post.can_be_seen_by?(@actor)
+        return render json: { error: { code: "not_found" } }, status: :not_found
+      end
+      op = Ingestion.select(:id, :post_id, :user_id, :file_ext, :byte_count, :sha256, :verified_at)
+        .find_by!(post_id: post.id, user_id: @actor.id)
+      unless op.verified_at && op.byte_count == post.file_size && op.file_ext == post.file_ext &&
+          TYPES.key?(op.file_ext) && post.md5.match?(/\A[0-9a-f]{32}\z/) && op.sha256.match?(/\A[0-9a-f]{64}\z/)
+        return render json: { error: { code: "media_source_conflict" } }, status: :conflict
+      end
+
+      render json: {
+        schema_version: 1, post_id: post.id, ingestion_id: op.id,
+        media_revision: 1, sha256: op.sha256, md5: post.md5,
+        file_size: op.byte_count, content_type: TYPES.fetch(op.file_ext),
+        verified_at: op.verified_at.utc.iso8601(6)
+      }
+    end
+
     def original
       authenticate!(scope: "core.library.read")
       return if performed?

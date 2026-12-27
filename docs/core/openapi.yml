@@ -241,6 +241,39 @@ paths:
         '413': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
         '503': { $ref: '#/components/responses/Error' }
+  /posts/{post_id}/analysis-source:
+    get:
+      operationId: coreNativeAnalysisSource
+      summary: Read the immutable source descriptor of an owned native post
+      description: Requires a Core library read bearer token and an owned visible active or pending native post with a verified ingestion. The descriptor includes no media bytes and grants no provider transfer or asynchronous worker access.
+      security: [{ AccessToken: [] }]
+      parameters:
+        - name: post_id
+          in: path
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+      responses:
+        '200':
+          description: Owner-verified native source descriptor
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [schema_version, post_id, ingestion_id, media_revision, sha256, md5, file_size, content_type, verified_at]
+                properties:
+                  schema_version: { const: 1 }
+                  post_id: { type: integer, format: int64, minimum: 1 }
+                  ingestion_id: { type: string, format: uuid }
+                  media_revision: { const: 1 }
+                  sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                  md5: { type: string, pattern: '^[0-9a-f]{32}$' }
+                  file_size: { type: integer, minimum: 1, maximum: 16777216 }
+                  content_type: { type: string, enum: [image/jpeg, image/png, image/webp, image/gif] }
+                  verified_at: { type: string, format: date-time }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /posts/{post_id}/original:
     get:
       operationId: getPostOriginal
