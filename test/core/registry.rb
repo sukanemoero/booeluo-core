@@ -87,6 +87,42 @@ class CoreRegistryAcceptance < Minitest::Test
     assert_equal 1, Core::ProfileBinding.where(profile_revision_id: profile_revision.id).count
   end
 
+  def test_model_routing_narrows_connection_policy_and_accepts_provider_tags
+    _, connection = @registry.create!(name: "Router", kind: "connection",
+      settings: connection_settings.merge(
+        "provider" => "openrouter",
+        "zero_data_retention" => true,
+        "routing" => { "only" => ["venice/fp8", "google-ai-studio"], "require_parameters" => true, "data_collection" => "deny" }
+      ))
+    settings = {
+      "model_code" => "qwen/demo:free",
+      "routing" => { "only" => ["venice/fp8"] },
+      "pricing" => { "input_per_1m_usd" => 0.04, "image_per_1m_usd" => 0.45 }
+    }
+    _, revision = @registry.create!(name: "Tagged model", kind: "model",
+      dependency_id: connection.id, settings: settings)
+    assert_equal settings, revision.settings
+    assert_equal settings["routing"], Core::RegistryConfig.public_settings("model", revision.settings)["routing"]
+    [
+      { "only" => ["unapproved"] },
+      { "only" => ["venice/fp8", "venice/fp8"] },
+      { "only" => [] },
+      { "zdr" => false },
+      { "require_parameters" => false },
+      { "data_collection" => "allow" },
+      { "allow_fallbacks" => true }
+    ].each do |routing|
+      assert_raises(Core::Registry::Invalid) do
+        @registry.create!(name: "Invalid route", kind: "model", dependency_id: connection.id,
+          settings: settings.merge("routing" => routing))
+      end
+    end
+    assert_raises(Core::Registry::Invalid) do
+      Core::RegistryConfig.validate!("model", { "model_code" => "invalid id" })
+    end
+    assert_equal "qwen3:8b", Core::RegistryConfig.validate!("model", { "model_code" => "qwen3:8b" })["model_code"]
+  end
+
   def test_permissions_are_exact_and_transitive
     connection, _, model, _, profile, _, strategy, _ = graph
     [strategy, profile, model].each { |resource| grant(resource, "use") }

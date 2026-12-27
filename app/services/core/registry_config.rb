@@ -14,7 +14,7 @@ module Core
     MODEL_FIELDS = %w[
       schema_version display_name upstream_revision capabilities modalities embedding_dimensions
       context_window max_output_tokens default_params pricing vector_space_id
-      preprocessing_version content_rating_contract
+      preprocessing_version content_rating_contract routing
     ].freeze
     PROFILE_FIELDS = %w[schema_version workflow_contract workflow_version overrides].freeze
     STRATEGY_FIELDS = %w[max_attempts selection retry_backoff_ms max_concurrency budget_tokens].freeze
@@ -67,17 +67,15 @@ module Core
         optional_integer!(settings, "rate_limit_rpm", 1..100_000)
         optional_integer!(settings, "max_concurrency", 1..256)
         optional_number!(settings, "budget_usd_daily", 0..1_000_000)
-        if settings.key?("routing")
-          invalid! unless settings["routing"].is_a?(Hash) && settings["routing"].size <= 16
-          reject_secret_keys!(settings["routing"])
-        end
+        validate_routing!(settings["routing"]) if settings.key?("routing")
+        invalid! if settings["routing"].present? && settings["provider"] != "openrouter"
       when "model"
         invalid! unless settings.is_a?(Hash)
         reject_secret_keys!(settings)
         fields!(settings, %w[model_code], MODEL_FIELDS)
         optional_integer!(settings, "schema_version", 1..1)
         code = settings.fetch("model_code")
-        invalid! unless code.is_a?(String) && code.match?(/\A[a-zA-Z0-9_.\/-]{1,120}\z/)
+        invalid! unless code.is_a?(String) && code.match?(/\A[a-zA-Z0-9_.\/:-]{1,120}\z/)
         if settings.key?("display_name")
           name = settings["display_name"]
           invalid! unless name.is_a?(String) && name.length.between?(1, 120) && !name.match?(/[[:cntrl:]]/)
@@ -94,6 +92,7 @@ module Core
         optional_integer!(settings, "max_output_tokens", 1..settings.fetch("context_window", TOKEN_LIMIT))
         validate_parameters!(settings["default_params"]) if settings.key?("default_params")
         validate_pricing!(settings["pricing"]) if settings.key?("pricing")
+        validate_routing!(settings["routing"]) if settings.key?("routing")
       when "profile"
         invalid! unless settings.is_a?(Hash)
         reject_secret_keys!(settings)
@@ -130,6 +129,29 @@ module Core
     def self.validate_connection_capabilities!(model, connection)
       permitted = connection.fetch("capabilities", CAPABILITIES)
       invalid! unless connection.fetch("enabled", true) && (model.fetch("capabilities", []) - permitted).empty?
+      base = connection.fetch("routing", {})
+      route = model.fetch("routing", {})
+      invalid! if route.present? && connection["provider"] != "openrouter"
+      if base.key?("only") && route.key?("only")
+        invalid! unless (route.fetch("only") - base.fetch("only")).empty?
+      end
+      invalid! if (connection["zero_data_retention"] == true || base["zdr"] == true) && route["zdr"] == false
+      invalid! if base["require_parameters"] == true && route["require_parameters"] == false
+    end
+
+    # A model can narrow connection routing, not relax it. Missing fields
+    # inherit. The execution adapter requires an effective OpenRouter allowlist.
+    def self.validate_routing!(routing)
+      fields!(routing, [], %w[only require_parameters data_collection zdr])
+      if routing.key?("only")
+        slugs = routing["only"]
+        invalid! unless slugs.is_a?(Array) && slugs.size.between?(1, 4) &&
+          slugs.uniq == slugs && slugs.all? { |slug| slug.is_a?(String) &&
+            slug.match?(/\A[a-z0-9][a-z0-9._-]{0,63}(\/[a-z0-9][a-z0-9._-]{0,63}){0,3}\z/) }
+      end
+      optional_choice!(routing, "require_parameters", [true, false])
+      optional_choice!(routing, "zdr", [true, false])
+      optional_choice!(routing, "data_collection", ["deny"])
     end
 
     def self.validate_overrides!(settings, models)
@@ -185,9 +207,10 @@ module Core
     end
 
     def self.validate_pricing!(pricing)
-      fields!(pricing, [], %w[input_per_1m_usd output_per_1m_usd currency provenance])
+      fields!(pricing, [], %w[input_per_1m_usd output_per_1m_usd image_per_1m_usd currency provenance])
       optional_number!(pricing, "input_per_1m_usd", 0..10_000)
       optional_number!(pricing, "output_per_1m_usd", 0..10_000)
+      optional_number!(pricing, "image_per_1m_usd", 0..10_000)
       optional_string!(pricing, "currency", 3..8)
       optional_string!(pricing, "provenance", 1..120)
     end
