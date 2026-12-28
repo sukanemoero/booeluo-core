@@ -37,7 +37,7 @@ module Core
       authorization = request.authorization
       raise Oidc::Error unless authorization&.match?(/\ABearer [^ ]{1,8192}\z/)
       raise Registry::Invalid unless request.query_parameters.empty? &&
-        request.raw_post.empty?
+        request.raw_post.to_s.empty?
       claims = Oidc.new.access_token(authorization.delete_prefix("Bearer "), scope: "core.registry.use")
       actor = Identity.user_for(claims)
       authenticated = Identity.verified(claims)
