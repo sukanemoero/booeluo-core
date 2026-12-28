@@ -199,24 +199,9 @@ module Core
       authenticate!(scope: "core.library.read")
       return if performed?
 
-      post = Post.find(path_id(params[:post_id]))
-      unless post.user_id == @actor.id && %w[active pending].include?(post.status) &&
-          !post.is_held? && post.can_be_seen_by?(@actor)
-        return render json: { error: { code: "not_found" } }, status: :not_found
-      end
-      op = Ingestion.select(:id, :post_id, :user_id, :file_ext, :byte_count, :sha256, :verified_at)
-        .find_by!(post_id: post.id, user_id: @actor.id)
-      unless op.verified_at && op.byte_count == post.file_size && op.file_ext == post.file_ext &&
-          TYPES.key?(op.file_ext) && post.md5.match?(/\A[0-9a-f]{32}\z/) && op.sha256.match?(/\A[0-9a-f]{64}\z/)
-        return render json: { error: { code: "media_source_conflict" } }, status: :conflict
-      end
-
-      render json: {
-        schema_version: 1, post_id: post.id, ingestion_id: op.id,
-        media_revision: 1, sha256: op.sha256, md5: post.md5,
-        file_size: op.byte_count, content_type: TYPES.fetch(op.file_ext),
-        verified_at: op.verified_at.utc.iso8601(6)
-      }
+      render json: NativeExecutionMedia.describe!(@actor, path_id(params[:post_id]))
+    rescue NativeExecutionMedia::Conflict
+      render json: { error: { code: "media_source_conflict" } }, status: :conflict
     end
 
     def original

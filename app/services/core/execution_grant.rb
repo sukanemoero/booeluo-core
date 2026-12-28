@@ -72,7 +72,10 @@ module Core
 
         digest = Digest::SHA256.hexdigest(JSON.generate(claims.values_at("iss", "client_id", "jti")))
         ExecutionRedemption.create!(token_digest: digest, actor_id: actor.id, resource_id: resource_id,
-          revision_id: revision_id, expires_at: expires, created_at: now)
+          revision_id: revision_id, expires_at: expires, created_at: now,
+          job_id: job_id, snapshot_id: payload.fetch(:snapshot_id), subject_issuer: claims.fetch("iss"),
+          subject_id: claims.fetch("sub"), workload_identity: act_sub,
+          revision_ids: payload.fetch(:revisions).map { |entry| entry.fetch(:id) }.sort)
         payload
       end
     rescue ActiveRecord::RecordNotUnique

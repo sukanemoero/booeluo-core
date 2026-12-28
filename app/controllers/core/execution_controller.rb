@@ -1,5 +1,6 @@
 module Core
   class ExecutionController < ActionController::API
+    wrap_parameters false
     before_action { response.headers["Cache-Control"] = "no-store" }
     rescue_from Oidc::Error, HttpsJson::Error do
       response.headers["WWW-Authenticate"] = "Bearer"
@@ -10,6 +11,9 @@ module Core
     end
     rescue_from ExecutionGrant::Unavailable do
       problem("execution_delegation_unavailable", :service_unavailable)
+    end
+    rescue_from NativeExecutionMedia::Conflict do
+      problem("native_media_conflict", :conflict)
     end
     rescue_from ExecutionGrant::Replayed do
       problem("execution_grant_consumed", :conflict)
@@ -41,7 +45,41 @@ module Core
         revision_ids: body["revision_ids"],
         job_id: body["job_id"]
       )
+      if body.key?("native_source") || NativeExecutionMedia.bound?(body["job_id"])
+        native = result.fetch(:authorized) && NativeExecutionMedia.authorized?(
+          job_id: body["job_id"], snapshot_id: body["native_snapshot_id"],
+          source: body["native_source"], subject_issuer: body["subject_issuer"],
+          subject_id: body["subject_id"], revision_ids: body["revision_ids"],
+          peer_cert: request.env["puma.peercert"])
+        result = result.merge(authorized: native, native_source_authorized: native,
+          reason: native ? "ok" : "native_media_revoked_or_mismatched")
+      end
       render json: result, status: :ok
+    end
+
+    def bind_media
+      authorization = request.authorization
+      raise Oidc::Error unless authorization&.match?(/\ABearer [^ ]{1,8192}\z/)
+      return problem("invalid_request", :unprocessable_entity) unless request.media_type == "application/json"
+
+      claims = Oidc.new.access_token(authorization.delete_prefix("Bearer "), scope: "core.library.read")
+      body = request.request_parameters
+      return problem("invalid_request", :unprocessable_entity) unless body.keys.sort == %w[snapshot_id source]
+      binding = NativeExecutionMedia.bind!(job_id: params[:job_id], snapshot_id: body["snapshot_id"],
+        source: body["source"], claims: claims, peer_cert: request.env["puma.peercert"])
+      render json: { job_id: binding.job_id, snapshot_id: binding.snapshot_id, source: binding.source,
+        native_source_authorized: true }
+    end
+
+    def original_media
+      source, bytes = NativeExecutionMedia.original!(job_id: params[:job_id], peer_cert: request.env["puma.peercert"])
+      response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+      response.headers["X-Content-Type-Options"] = "nosniff"
+      response.headers["X-Booeluo-SHA256"] = source.fetch("sha256")
+      response.headers["X-Booeluo-Post-Id"] = source.fetch("post_id").to_s
+      response.headers["X-Booeluo-Ingestion-Id"] = source.fetch("ingestion_id")
+      response.headers["ETag"] = %("sha256:#{source.fetch('sha256')}")
+      send_data bytes, disposition: "attachment", type: source.fetch("content_type"), filename: "original"
     end
 
     def authz_events

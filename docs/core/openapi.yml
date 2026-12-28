@@ -306,6 +306,43 @@ paths:
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
+  /execution-media/{job_id}:
+    post:
+      operationId: bindNativeExecutionMedia
+      summary: Bind an owned native source to a redeemed Profile job
+      description: Requires Backend workload mTLS and a fresh Core human token with library read, registry use and aal2. This does not grant external transfer consent.
+      security: [{ AccessToken: [] }]
+      parameters:
+        - { name: job_id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [snapshot_id, source]
+              properties:
+                snapshot_id: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+                source: { type: object, description: Exact analysis-source descriptor }
+      responses:
+        '200': { description: Immutable job and native source binding }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /execution-media/{job_id}/original:
+    get:
+      operationId: readNativeExecutionMedia
+      summary: Read original bytes for an authorized native job
+      description: Requires the bound Backend workload mTLS identity. Rechecks live identity, pinned resource permissions, ownership, visibility and original digest. No human bearer is persisted.
+      security: []
+      parameters:
+        - { name: job_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Bounded verified original bytes }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /execution-snapshot:
     post:
       operationId: redeemExecutionGrant

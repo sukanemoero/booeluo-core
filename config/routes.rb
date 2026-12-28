@@ -4,6 +4,8 @@ Rails.application.routes.draw do
   get "up" => "rails/health#show"
   post "core/v1/execution-snapshot" => "core/execution#create"
   post "core/v1/execution-authorization/check" => "core/execution#check_authorization"
+  post "core/v1/execution-media/:job_id" => "core/execution#bind_media"
+  get "core/v1/execution-media/:job_id/original" => "core/execution#original_media"
   get "core/v1/authz-events" => "core/execution#authz_events"
   get "core/v1/me" => "core/media#me"
   get "core/v1/ingestions" => "core/media#ingestions"
