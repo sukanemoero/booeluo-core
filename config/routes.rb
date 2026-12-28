@@ -19,6 +19,7 @@ Rails.application.routes.draw do
   get "core/v1/posts/:post_id/preview" => "core/media#preview",
     constraints: { post_id: /[1-9][0-9]{0,18}/ }
   get "core/v1/posts/:post_id/analysis-source" => "core/media#analysis_source", defaults: { format: :json }
+  post "core/v1/analysis-sources" => "core/media#analysis_sources", defaults: { format: :json }
   get "core/v1/posts/:post_id/original" => "core/media#original",
     constraints: { post_id: /[1-9][0-9]{0,18}/ }
   post "core/v1/posts/:post_id/tags/additive" => "core/media#add_tags",

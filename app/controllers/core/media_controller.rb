@@ -204,6 +204,32 @@ module Core
       render json: { error: { code: "media_source_conflict" } }, status: :conflict
     end
 
+    # Bounded metadata-only read for retrieval. Missing, hidden and changed
+    # sources are omitted alike. No transfer permission or bytes are returned.
+    def analysis_sources
+      raise Oidc::Error unless bearer_request?
+      authenticate!(scope: "core.library.read")
+      return if performed?
+
+      unless request.media_type == "application/json" && request.query_parameters.empty? &&
+          request.raw_post.to_s.bytesize <= 4096
+        return render json: { error: { code: "invalid_request" } }, status: :bad_request
+      end
+      body = request.request_parameters
+      ids = body["post_ids"]
+      unless body.keys == ["post_ids"] && ids.is_a?(Array) && ids.length.between?(1, 64) &&
+          ids.uniq == ids && ids.all? { |id| id.is_a?(Integer) && id.between?(1, 2**63 - 1) }
+        return render json: { error: { code: "invalid_request" } }, status: :unprocessable_entity
+      end
+
+      items = ids.filter_map do |id|
+        NativeExecutionMedia.describe!(@actor, id)
+      rescue ActiveRecord::RecordNotFound, NativeExecutionMedia::Conflict
+        nil
+      end
+      render json: { schema_version: 1, items: items }
+    end
+
     def original
       authenticate!(scope: "core.library.read")
       return if performed?

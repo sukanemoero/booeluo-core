@@ -161,6 +161,22 @@ class CoreMediaV12Acceptance < Minitest::Test
       "HTTP_AUTHORIZATION" => "Bearer #{api_token("core.library.read", subject: "media-other-sub")}").status
     assert_equal %w[scan decode scan], @calls
 
+    batch_source_url = "https://core.invalid/core/v1/analysis-sources"
+    batch_sources = lambda do |ids, token = read_token|
+      @http.post(batch_source_url, "HTTP_AUTHORIZATION" => "Bearer #{token}",
+        "CONTENT_TYPE" => "application/json", input: JSON.generate(post_ids: ids))
+    end
+    batch = batch_sources.call([post_id, 2**63 - 1])
+    assert_equal 200, batch.status, batch.body
+    assert_equal({ "schema_version" => 1, "items" => [source] }, JSON.parse(batch.body))
+    assert_equal [], JSON.parse(batch_sources.call([post_id], api_token("core.library.read", subject: "media-other-sub")).body).fetch("items")
+    assert_equal 401, batch_sources.call([post_id], upload_token).status
+    assert_equal 422, batch_sources.call([post_id, post_id]).status
+    assert_equal 422, batch_sources.call((1..65).to_a).status
+    assert_equal 422, batch_sources.call([0]).status
+    assert_equal 422, batch_sources.call([post_id.to_s]).status
+    assert_equal %w[scan decode scan], @calls
+
     # Wrong scope rejected
     assert_equal 401, @http.get("https://core.invalid/core/v1/posts/#{post_id}/original",
       "HTTP_AUTHORIZATION" => "Bearer #{upload_token}").status
@@ -206,6 +222,7 @@ class CoreMediaV12Acceptance < Minitest::Test
     # Deleted post returns 404 on /original and /analysis-source
     Post.where(id: post_id).update_all(status: "deleted")
     assert_equal 404, @http.get(source_url, "HTTP_AUTHORIZATION" => "Bearer #{read_token}").status
+    assert_equal [], JSON.parse(batch_sources.call([post_id]).body).fetch("items")
     assert_equal 404, @http.get("https://core.invalid/core/v1/posts/#{post_id}/original",
       "HTTP_AUTHORIZATION" => "Bearer #{read_token}").status
   end
