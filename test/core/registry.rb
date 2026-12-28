@@ -87,6 +87,22 @@ class CoreRegistryAcceptance < Minitest::Test
     assert_equal 1, Core::ProfileBinding.where(profile_revision_id: profile_revision.id).count
   end
 
+  def test_ollama_native_connection_validation
+    config = connection_settings.merge("endpoint" => "https://ollama.invalid", "provider" => "ollama",
+      "dialect" => "ollama_native", "capabilities" => %w[vision embeddings])
+    assert_equal config, Core::RegistryConfig.validate!("connection", config)
+    [
+      { "endpoint" => "https://ollama.invalid/api/" },
+      { "endpoint" => "https://ollama.invalid/v1" },
+      { "provider" => "openrouter" },
+      { "auth" => "api_key_header" },
+      { "capabilities" => %w[rerank] },
+      { "zero_data_retention" => true }
+    ].each do |patch|
+      assert_raises(Core::Registry::Invalid) { Core::RegistryConfig.validate!("connection", config.merge(patch)) }
+    end
+  end
+
   def test_model_routing_narrows_connection_policy_and_accepts_provider_tags
     _, connection = @registry.create!(name: "Router", kind: "connection",
       settings: connection_settings.merge(

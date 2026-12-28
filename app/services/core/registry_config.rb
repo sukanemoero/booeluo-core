@@ -29,8 +29,8 @@ module Core
         if protocol == "http-json"
           invalid! unless ENV["CORE_ALLOW_LOOPBACK_HTTP"] == "1"
           fields!(settings, %w[protocol endpoint], CONNECTION_FIELDS)
-          invalid! if settings.key?("credential_ref") || settings.key?("tls_policy_ref") ||
-            settings.key?("tls_ca_ref") || settings.key?("tls_client_cert_ref") || settings.key?("tls_client_key_ref")
+          invalid! if %w[credential_ref credential_version tls_policy_ref tls_policy_version tls_ca_ref tls_client_cert_ref tls_client_key_ref].any? { |key| settings.key?(key) }
+          invalid! if settings.fetch("auth", "bearer") != "bearer"
           endpoint = settings.fetch("endpoint")
           validate_loopback_http!(endpoint)
         else
@@ -61,6 +61,13 @@ module Core
         optional_choice!(settings, "enabled", [true, false])
         optional_choice!(settings, "zero_data_retention", [true, false])
         optional_list!(settings, "capabilities", CAPABILITIES)
+        if settings["dialect"] == "ollama_native"
+          invalid! unless settings["provider"] == "ollama" && settings.fetch("auth", "bearer") == "bearer"
+          path = URI.parse(endpoint).path
+          invalid! if path.match?(%r{/(?:api|v[0-9]+)/?\z})
+          invalid! unless (settings.fetch("capabilities", []) - %w[chat vision embeddings content_rating regions]).empty?
+          invalid! if settings["zero_data_retention"] == true
+        end
         optional_integer!(settings, "max_request_bytes", 1024..16_777_216)
         optional_integer!(settings, "connect_timeout_seconds", 1..30)
         optional_integer!(settings, "read_timeout_seconds", 1..120)
