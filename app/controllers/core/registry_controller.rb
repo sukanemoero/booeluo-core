@@ -31,7 +31,8 @@ module Core
         resource_registry: true, registry_snapshots: true, service_delegation: ExecutionGrant.configured?,
         ingestion: IngestionGate.available?,
         registry_bearer_writes: true, registry_acl_api: true,
-        library_api: true, execution_authz_check: true }
+        library_api: true, execution_authz_check: true,
+        native_execution_media: ExecutionGrant.configured? && ExecutionGrant.require_peer_san? }
     end
 
     def readiness
