@@ -35,6 +35,8 @@ Rails.application.routes.draw do
   scope "core/v1", controller: "core/registry", defaults: { format: :json } do
     get "capabilities", action: :capabilities
     get "readiness", action: :readiness
+    get "me/analysis-profile", action: :analysis_profile
+    post "me/analysis-profile", action: :update_analysis_profile
     get "principals", action: :principals
     get "resources", action: :index
     post "resources", action: :create

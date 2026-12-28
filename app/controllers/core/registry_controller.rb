@@ -32,7 +32,8 @@ module Core
         ingestion: IngestionGate.available?,
         registry_bearer_writes: true, registry_acl_api: true,
         library_api: true, execution_authz_check: true,
-        native_execution_media: ExecutionGrant.configured? && ExecutionGrant.require_peer_san? }
+        native_execution_media: ExecutionGrant.configured? && ExecutionGrant.require_peer_san?,
+        personal_analysis_profile: true }
     end
 
     def readiness
@@ -132,6 +133,21 @@ module Core
       render json: { resource_id: revision.resource_id, revision_id: revision.id, kind: revision.kind }
     end
 
+    # Preferences belong to the current Core account, not to the registry
+    # owner or a deployment-global default. They confer no execution grant.
+    def analysis_profile
+      raise Registry::Invalid unless request.query_parameters.empty?
+      render json: analysis_preferences.read
+    end
+
+    def update_analysis_profile
+      raise Registry::Invalid unless request.query_parameters.empty?
+      body = body_params(%w[generation resource_id revision_id])
+      raise Registry::Invalid unless body.keys.sort == %w[generation resource_id revision_id]
+      render json: analysis_preferences.update!(generation: body["generation"],
+        resource_id: body["resource_id"], revision_id: body["revision_id"])
+    end
+
     def create
       body = body_params(%w[kind name settings dependency_id bindings])
       resource, revision = registry.create!(name: body["name"], kind: body["kind"],
@@ -224,7 +240,7 @@ module Core
 
         scope = if %w[create update revise activate archive update_permissions].include?(action_name)
           "core.registry.write"
-        elsif %w[resolve snapshot].include?(action_name)
+        elsif %w[resolve snapshot analysis_profile update_analysis_profile].include?(action_name)
           "core.registry.use"
         else
           "core.registry.read"
@@ -266,6 +282,10 @@ module Core
 
     def viewable(include_archived: false)
       Resource.permitted(@actor, "view", include_archived: include_archived, authenticated: @authenticated)
+    end
+
+    def analysis_preferences
+      AnalysisPreferences.new(@actor, authenticated: @authenticated)
     end
 
     def resolver

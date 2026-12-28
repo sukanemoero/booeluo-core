@@ -254,6 +254,79 @@ class CoreRegistryAcceptance < Minitest::Test
     assert_equal 4, Core::Resource.where(owner_id: @reader.id).count
   end
 
+  def test_personal_analysis_profile_is_pinned_isolated_and_revocable
+    connection, _, model, model_revision, profile, revision, strategy, strategy_revision = graph
+    @registry.activate!(profile.id, generation: 0, revision_id: revision.id)
+    owner = Core::AnalysisPreferences.new(@owner)
+    reader = Core::AnalysisPreferences.new(@reader)
+    assert_equal({ generation: 0, state: "unset", profile: nil }, owner.read)
+    args = { generation: 0, resource_id: profile.id, revision_id: revision.id }
+    assert_raises(ActiveRecord::RecordNotFound) { reader.update!(**args) }
+    [profile, model].each { |resource| grant(resource, "use") }
+    grant(profile, "view")
+    assert_raises(ActiveRecord::RecordNotFound) { reader.update!(**args) }
+    grant(connection, "use")
+    assert_raises(ActiveRecord::RecordNotFound) do
+      owner.update!(generation: 0, resource_id: strategy.id, revision_id: strategy_revision.id)
+    end
+    assert_raises(Core::Registry::Invalid) { owner.update!(**args.merge(revision_id: nil)) }
+    saved = owner.update!(**args)
+    assert_equal({ generation: 1, state: "ready", profile: { resource_id: profile.id, revision_id: revision.id, name: "Profile" } }, saved)
+    assert_equal saved, owner.update!(**args.merge(generation: 1))
+    assert_raises(Core::Registry::Stale) { owner.update!(**args) }
+    assert_equal "unset", reader.read.fetch(:state)
+    assert_equal "ready", reader.update!(**args).fetch(:state)
+    _, newer = @registry.revise!(profile.id, generation: profile.reload.generation, settings: {},
+      bindings: [{ "model_revision_id" => model_revision.id, "role" => "primary", "priority" => 0 }])
+    @registry.activate!(profile.id, generation: profile.reload.generation, revision_id: newer.id)
+    assert_equal({ generation: 1, state: "stale", profile: nil }, owner.read)
+    assert_raises(Core::Registry::Stale) { owner.update!(**args.merge(generation: 1)) }
+    assert_equal newer.id, owner.update!(**args.merge(generation: 1, revision_id: newer.id)).dig(:profile, :revision_id)
+    @registry.archive!(connection.id, generation: connection.reload.generation)
+    assert_equal({ generation: 2, state: "unavailable", profile: nil }, owner.read)
+    assert_equal({ generation: 1, state: "unavailable", profile: nil }, reader.read)
+    assert_equal({ generation: 2, state: "unset", profile: nil }, reader.update!(generation: 1, resource_id: nil, revision_id: nil))
+    assert_equal "unavailable", owner.read.fetch(:state)
+    Core::Account.find(@reader.id).update!(state: "suspended")
+    assert_raises(ActiveRecord::RecordNotFound) { reader.read }
+  end
+
+  def test_personal_analysis_profile_http_scope_and_body
+    _, _, _, _, profile, revision, _, _ = graph
+    @registry.activate!(profile.id, generation: 0, revision_id: revision.id)
+    [@owner, @reader].zip(%w[owner reader]).each do |actor, subject|
+      Core::Identity.create!(user_id: actor.id, issuer: "https://issuer.invalid", subject: subject)
+    end
+    oidc_constructor = Core::Oidc.method(:new)
+    access_token = Core::Oidc.instance_method(:access_token)
+    Core::Oidc.define_singleton_method(:new) { allocate }
+    Core::Oidc.define_method(:access_token) do |token, scope:|
+      raise Core::Oidc::Error unless scope == "core.registry.use" && %w[owner reader].include?(token)
+      { "iss" => "https://issuer.invalid", "sub" => token, "iat" => Time.now.to_i }
+    end
+    path = "/me/analysis-profile"
+    write = lambda do |body, token = "owner"|
+      Rack::MockRequest.new(Rails.application).post("https://core.invalid/core/v1#{path}",
+        "HTTP_AUTHORIZATION" => "Bearer #{token}", "REMOTE_ADDR" => "192.0.2.10",
+        "CONTENT_TYPE" => "application/json", input: JSON.generate(body))
+    end
+    input = { generation: 0, resource_id: profile.id, revision_id: revision.id }
+    assert_equal 401, api_get(path).status
+    assert_equal 422, write.call(input.merge(user_id: @reader.id)).status
+    assert_equal 404, write.call(input, "reader").status
+    response = write.call(input)
+    assert_equal 200, response.status, response.body
+    assert_equal "no-store", response["Cache-Control"]
+    assert_equal revision.id, JSON.parse(response.body).dig("profile", "revision_id")
+    assert_equal "unset", JSON.parse(api_get(path, token: "reader").body).fetch("state")
+    assert_equal 409, write.call(input).status
+    assert_equal 422, api_get(path + "?user_id=#{@reader.id}", token: "owner").status
+    assert_equal 200, write.call({ generation: 1, resource_id: nil, revision_id: nil }).status
+  ensure
+    Core::Oidc.define_method(:access_token, access_token) if access_token
+    Core::Oidc.define_singleton_method(:new, oidc_constructor) if oidc_constructor
+  end
+
   def test_http_filters_history_and_scoped_redaction
     connection, original, _, _, _, _, strategy, selected = graph
     Core::Identity.create!(user_id: @owner.id, issuer: "https://issuer.invalid", subject: "registry-owner")

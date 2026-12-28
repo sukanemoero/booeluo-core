@@ -30,6 +30,45 @@ paths:
         '200':
           description: Registry database reachable and registry table present
         '503': { $ref: '#/components/responses/Error' }
+  /me/analysis-profile:
+    get:
+      operationId: getPersonalAnalysisProfile
+      description: Current account only; requires core.registry.use. Revalidates the active exact Profile and recursive use and root view permissions. Stale or unavailable selections disclose no resource metadata.
+      security: [{ BrowserSession: [] }, { AccessToken: [] }]
+      responses:
+        '200':
+          description: Personal default (not an execution authorization)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PersonalAnalysisProfile' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    post:
+      operationId: updatePersonalAnalysisProfile
+      description: Compare-and-set personal preference. Select an exact active Profile revision, or clear both IDs. Does not activate a resource, grant permission, authorize transfer or create a job. Requires core.registry.use.
+      security: [{ BrowserSession: [] }, { AccessToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [generation, resource_id, revision_id]
+              properties:
+                generation: { type: integer, minimum: 0, maximum: 9007199254740991 }
+                resource_id: { type: [integer, 'null'], format: int64, minimum: 1 }
+                revision_id: { type: [integer, 'null'], format: int64, minimum: 1 }
+      responses:
+        '200':
+          description: Saved personal preference
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PersonalAnalysisProfile' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /resources:
     get:
       operationId: listResources
@@ -502,6 +541,23 @@ components:
                 properties:
                   code: { type: string }
   schemas:
+    PersonalAnalysisProfile:
+      type: object
+      additionalProperties: false
+      required: [generation, state, profile]
+      properties:
+        generation: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        state: { type: string, enum: [unset, ready, stale, unavailable] }
+        profile:
+          oneOf:
+            - type: 'null'
+            - type: object
+              additionalProperties: false
+              required: [resource_id, revision_id, name]
+              properties:
+                resource_id: { type: integer, format: int64, minimum: 1 }
+                revision_id: { type: integer, format: int64, minimum: 1 }
+                name: { type: string, minLength: 1 }
     Kind:
       type: string
       enum: [connection, model, profile, strategy]
