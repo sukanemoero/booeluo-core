@@ -19,7 +19,8 @@ class CoreMediaV12Acceptance < Minitest::Test
       "CORE_OIDC_TOKEN_URL" => "https://media-issuer.invalid/token", "CORE_OIDC_JWKS_URL" => "https://media-issuer.invalid/jwks",
       "CORE_OIDC_REDIRECT_URI" => "https://core.invalid/core/auth/callback",
       "CORE_OIDC_API_AUDIENCE" => "core-api", "CORE_OIDC_API_CLIENTS" => "frontend-gateway",
-      "CORE_DIRECT_INGESTION" => "1", "CORE_MAX_UPLOAD_BYTES" => "1048576"
+      "CORE_DIRECT_INGESTION" => "1", "CORE_MAX_UPLOAD_BYTES" => "1048576",
+      "CORE_OIDC_EXECUTION_AUDIENCE" => "core-execution", "CORE_OIDC_EXECUTION_CLIENTS" => "backend-fixture"
     }
     @env_keys = settings.keys
     @previous = ENV.to_h.slice(*@env_keys)
@@ -244,14 +245,99 @@ class CoreMediaV12Acceptance < Minitest::Test
     assert_equal 413, too_big.status
   end
 
+  def test_native_execution_media_is_bound_to_job_and_revocable
+    boundary = "----NativeMediaJobBoundary"
+    created = @http.post("https://core.invalid/core/v1/ingestions",
+      "HTTP_AUTHORIZATION" => "Bearer #{api_token('core.uploads.write')}",
+      "HTTP_IDEMPOTENCY_KEY" => "native-job-ing",
+      "CONTENT_TYPE" => "multipart/form-data; boundary=#{boundary}",
+      input: multipart_body(boundary, PNG, tags: "fixture", rating: "safe"))
+    assert_equal 201, created.status, created.body
+    post_id = JSON.parse(created.body).fetch("post_id")
+    source = JSON.parse(@http.get("https://core.invalid/core/v1/posts/#{post_id}/analysis-source",
+      "HTTP_AUTHORIZATION" => "Bearer #{api_token('core.library.read')}").body)
+    registry = Core::Registry.new(@user)
+    _, conn = registry.create!(name: "Native Connection", kind: "connection", settings: {
+      "protocol" => "https-json", "endpoint" => "https://example.invalid/v1", "credential_ref" => "security:fixture",
+      "provider" => "openrouter", "dialect" => "openai_v1", "auth" => "bearer", "capabilities" => ["vision"] })
+    _, model = registry.create!(name: "Native Model", kind: "model", dependency_id: conn.id,
+      settings: { "model_code" => "fixture", "capabilities" => ["vision"], "modalities" => ["text", "image"] })
+    profile, rev = registry.create!(name: "Native Profile", kind: "profile", settings: {},
+      bindings: [{ "model_revision_id" => model.id, "role" => "vision", "priority" => 0 }])
+    registry.activate!(profile.id, generation: 0, revision_id: rev.id)
+    job_id = SecureRandom.uuid
+    workload = "spiffe://security.example.internal/workload/backend"
+    cert = OpenSSL::X509::Certificate.new
+    cert.version = 2
+    cert.serial = 1
+    cert.subject = OpenSSL::X509::Name.parse("/CN=backend")
+    cert.issuer = cert.subject
+    cert.public_key = @key.public_key
+    cert.not_before = Time.now - 60
+    cert.not_after = Time.now + 3600
+    ef = OpenSSL::X509::ExtensionFactory.new
+    ef.subject_certificate = cert
+    ef.issuer_certificate = cert
+    cert.add_extension(ef.create_extension("subjectAltName", "URI:#{workload}"))
+    cert.sign(@key, OpenSSL::Digest::SHA256.new)
+    now = Time.now.to_i
+    token = JWT.encode({ "iss" => @issuer, "sub" => "media-sub", "aud" => "core-execution", "iat" => now,
+      "exp" => now + 45, "jti" => SecureRandom.uuid, "client_id" => "backend-fixture",
+      "scope" => "core.registry.execute", "core_resource_id" => profile.id, "core_revision_id" => rev.id,
+      "core_job_id" => job_id, "acr" => "aal2", "act" => { "sub" => workload } },
+      @key, "RS256", kid: "media-kid", typ: "at+jwt")
+    snap = @http.post("https://core.invalid/core/v1/execution-snapshot",
+      "HTTP_AUTHORIZATION" => "Bearer #{token}", "puma.peercert" => cert)
+    assert_equal 200, snap.status, snap.body
+    snapshot = JSON.parse(snap.body)
+    url = "https://core.invalid/core/v1/execution-media/#{job_id}"
+    body = { "snapshot_id" => snapshot.fetch("snapshot_id"), "source" => source }
+    bind = ->(payload, human, peer) {
+      @http.post(url, "HTTP_AUTHORIZATION" => "Bearer #{human}", "puma.peercert" => peer,
+        "CONTENT_TYPE" => "application/json", input: JSON.generate(payload))
+    }
+    human = api_token("core.library.read core.registry.use")
+    assert_equal 404, @http.get("#{url}/original", "puma.peercert" => cert).status
+    assert_equal 401, bind.call(body, human, nil).status
+    assert_equal 401, bind.call(body, api_token("core.library.read"), cert).status
+    assert_equal 401, bind.call(body, api_token("core.library.read core.registry.use", acr: "aal1"), cert).status
+    assert_equal 409, bind.call(body.merge("source" => source.merge("sha256" => "a" * 64)), human, cert).status
+    accepted = bind.call(body, human, cert)
+    assert_equal 200, accepted.status, accepted.body
+    assert_equal true, JSON.parse(accepted.body).fetch("native_source_authorized")
+    assert_equal 200, bind.call(body, human, cert).status
+    assert_equal 1, Core::NativeExecutionSource.where(job_id: job_id).count
+    assert_equal 401, @http.get("#{url}/original").status
+    original = @http.get("#{url}/original", "puma.peercert" => cert)
+    assert_equal 200, original.status, original.body
+    assert_equal PNG, original.body.b
+    assert_equal source.fetch("sha256"), original["X-Booeluo-SHA256"]
+    auth = { subject_issuer: @issuer, subject_id: "media-sub",
+      revision_ids: snapshot.fetch("revisions").map { |r| r.fetch("id") }, job_id: job_id }
+    check = ->(payload) {
+      response = @http.post("https://core.invalid/core/v1/execution-authorization/check",
+        "puma.peercert" => cert, "CONTENT_TYPE" => "application/json", input: JSON.generate(payload))
+      assert_equal 200, response.status, response.body
+      JSON.parse(response.body)
+    }
+    assert_equal false, check.call(auth).fetch("authorized")
+    native = auth.merge(native_snapshot_id: snapshot.fetch("snapshot_id"), native_source: source)
+    assert_equal true, check.call(native).fetch("native_source_authorized")
+    assert_equal false, check.call(native.merge(native_source: source.merge("post_id" => post_id + 1))).fetch("authorized")
+    assert_equal false, check.call(native.merge(revision_ids: [rev.id])).fetch("authorized")
+    Post.where(id: post_id).update_all(status: "deleted")
+    assert_equal 404, @http.get("#{url}/original", "puma.peercert" => cert).status
+    assert_equal false, check.call(native).fetch("authorized")
+  end
+
   private
 
-  def api_token(scope, subject: "media-sub")
+  def api_token(scope, subject: "media-sub", acr: "aal2")
     now = Time.now.to_i
     JWT.encode({
       "iss" => @issuer, "sub" => subject, "aud" => "core-api",
       "iat" => now, "exp" => now + 120, "jti" => SecureRandom.uuid,
-      "client_id" => "frontend-gateway", "scope" => "openid #{scope}"
+      "client_id" => "frontend-gateway", "scope" => "openid #{scope}", "acr" => acr
     }, @key, "RS256", kid: "media-kid", typ: "at+jwt")
   end
 
