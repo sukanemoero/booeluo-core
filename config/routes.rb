@@ -4,6 +4,8 @@ Rails.application.routes.draw do
   get "up" => "rails/health#show"
   post "core/v1/execution-snapshot" => "core/execution#create"
   post "core/v1/execution-authorization/check" => "core/execution#check_authorization"
+  get "core/v1/runtime-context/:resource_id/:revision_id" => "core/execution#runtime_context",
+    defaults: { format: :json }, constraints: { resource_id: /[1-9][0-9]{0,18}/, revision_id: /[1-9][0-9]{0,18}/ }
   post "core/v1/execution-media/:job_id" => "core/execution#bind_media"
   get "core/v1/execution-media/:job_id/original" => "core/execution#original_media"
   get "core/v1/authz-events" => "core/execution#authz_events"

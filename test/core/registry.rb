@@ -254,6 +254,54 @@ class CoreRegistryAcceptance < Minitest::Test
     assert_equal 4, Core::Resource.where(owner_id: @reader.id).count
   end
 
+  def test_runtime_context_requires_workload_and_live_graph_without_redeeming
+    connection, initial, model, _, profile, revision, _, _ = graph
+    @registry.activate!(profile.id, generation: 0, revision_id: revision.id)
+    [@owner, @reader].zip(%w[owner reader]).each do |actor, subject|
+      Core::Identity.create!(user_id: actor.id, issuer: "https://issuer.invalid", subject: subject)
+    end
+    oidc_constructor = Core::Oidc.method(:new)
+    access_token = Core::Oidc.instance_method(:access_token)
+    Core::Oidc.define_singleton_method(:new) { allocate }
+    Core::Oidc.define_method(:access_token) do |token, scope:|
+      raise Core::Oidc::Error unless scope == "core.registry.use" && %w[owner reader].include?(token)
+      { "iss" => "https://issuer.invalid", "sub" => token, "iat" => Time.now.to_i }
+    end
+    cert = OpenSSL::X509::Certificate.new
+    ef = OpenSSL::X509::ExtensionFactory.new
+    ef.subject_certificate = cert
+    ef.issuer_certificate = cert
+    cert.add_extension(ef.create_extension("subjectAltName", "URI:#{Core::ExecutionGrant.allowed_act_subs.first}"))
+    request = lambda do |token, peer, resource = profile.id, rev = revision.id|
+      Rack::MockRequest.new(Rails.application).get("https://core.invalid/core/v1/runtime-context/#{resource}/#{rev}",
+        "HTTP_AUTHORIZATION" => "Bearer #{token}", "REMOTE_ADDR" => "192.0.2.10", "puma.peercert" => peer)
+    end
+    before = Core::ExecutionRedemption.count
+    assert_equal 401, request.call("owner", nil).status
+    assert_equal 401, request.call("wrong-scope", cert).status
+    assert_equal 404, request.call("reader", cert).status
+    res = request.call("owner", cert)
+    assert_equal 200, res.status, res.body
+    value = JSON.parse(res.body)
+    assert_equal %w[effective_bindings kind resource_id revision_id revisions schema_version], value.keys.sort
+    assert_equal revision.id, value.fetch("revision_id")
+    assert_equal [initial.id], value.fetch("revisions").select { |r| r["kind"] == "connection" }.pluck("id")
+    assert_equal 0.3, value.fetch("effective_bindings").first.dig("effective_parameters", "temperature")
+    assert_equal "no-store", res["Cache-Control"]
+    assert_equal 409, request.call("owner", cert, profile.id, revision.id + 1).status
+    grant(profile, "view")
+    [profile, model].each { |r| grant(r, "use") }
+    assert_equal 404, request.call("reader", cert).status
+    grant(connection, "use")
+    assert_equal 200, request.call("reader", cert).status
+    @registry.archive!(connection.id, generation: connection.reload.generation)
+    assert_equal 404, request.call("owner", cert).status
+    assert_equal before, Core::ExecutionRedemption.count
+  ensure
+    Core::Oidc.define_method(:access_token, access_token) if access_token
+    Core::Oidc.define_singleton_method(:new, oidc_constructor) if oidc_constructor
+  end
+
   def test_personal_analysis_profile_is_pinned_isolated_and_revocable
     connection, _, model, model_revision, profile, revision, strategy, strategy_revision = graph
     @registry.activate!(profile.id, generation: 0, revision_id: revision.id)

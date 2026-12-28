@@ -117,20 +117,31 @@ module Core
       { authorized: true, reason: "ok", checked_at: checked_at, authz_epoch: epoch }
     end
 
-    def self.execution_payload(graph, job_id)
+    # Internal diagnostics use the same immutable revision and parameter
+    # projection, but cannot create a receipt, grant or send-capable snapshot.
+    def self.runtime_context(graph)
       root = graph.first
-      revisions = graph.uniq(&:id).sort_by(&:id).map do |revision|
+      revisions = registry_revisions(graph, require_pin: false)
+      bindings = %w[profile strategy].include?(root.kind) ? effective_bindings_for(root, revisions) : []
+      { schema_version: 1, resource_id: root.resource_id, revision_id: root.id,
+        kind: root.kind, revisions: revisions, effective_bindings: bindings }
+    end
+
+    def self.registry_revisions(graph, require_pin: true)
+      graph.uniq(&:id).sort_by(&:id).map do |revision|
         settings = RegistryConfig.validate!(revision.kind, revision.settings).dup
         entry = { id: revision.id, resource_id: revision.resource_id, kind: revision.kind,
           settings: settings, dependency_id: revision.dependency_id, bindings: Snapshot.bindings(revision) }
         if revision.kind == "connection"
           cred_ver = settings["credential_version"] || revision.try(:credential_version)
           if settings["protocol"] != "http-json" && settings["credential_ref"].present?
-            raise Registry::Invalid, "missing pinned credential_version" if cred_ver.nil? || cred_ver.to_i < 1
-
-            cred_ver = cred_ver.to_i
-            settings["credential_version"] = cred_ver
-            entry[:credential_version] = cred_ver
+            if cred_ver.nil? || cred_ver.to_i < 1
+              raise Registry::Invalid, "missing pinned credential_version" if require_pin
+            else
+              cred_ver = cred_ver.to_i
+              settings["credential_version"] = cred_ver
+              entry[:credential_version] = cred_ver
+            end
           elsif cred_ver
             cred_ver = cred_ver.to_i
             settings["credential_version"] = cred_ver
@@ -139,11 +150,14 @@ module Core
         end
         entry
       end
+    end
+
+    def self.effective_bindings_for(root, revisions)
       profile_id = root.kind == "profile" ? root.id : root.dependency_id
       profile = revisions.find { |revision| revision.fetch(:id) == profile_id && revision.fetch(:kind) == "profile" }
       raise Registry::Invalid, "missing execution profile" unless profile
       by_id = revisions.index_by { |revision| revision.fetch(:id) }
-      effective_bindings = profile.fetch(:bindings).map do |binding|
+      profile.fetch(:bindings).map do |binding|
         model = by_id.fetch(binding.fetch("model_revision_id"))
         model_settings = model.fetch(:settings)
         # Precedence: model defaults -> model max_output_tokens -> profile overrides -> binding overrides
@@ -154,6 +168,12 @@ module Core
           .merge(binding.fetch("overrides", {}))
         binding.merge("effective_parameters" => parameters)
       end
+    end
+
+    def self.execution_payload(graph, job_id)
+      root = graph.first
+      revisions = registry_revisions(graph)
+      effective_bindings = effective_bindings_for(root, revisions)
       # Keep the historical strategy wire representation (and fingerprint)
       # unchanged. A direct profile uses explicit, versioned root identity.
       identity = if root.kind == "profile"
@@ -176,6 +196,6 @@ module Core
       else value
       end
     end
-    private_class_method :execution_payload, :canonical
+    private_class_method :execution_payload, :registry_revisions, :effective_bindings_for, :canonical
   end
 end

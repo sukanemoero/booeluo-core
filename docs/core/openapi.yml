@@ -30,6 +30,20 @@ paths:
         '200':
           description: Registry database reachable and registry table present
         '503': { $ref: '#/components/responses/Error' }
+  /runtime-context/{resource_id}/{revision_id}:
+    get:
+      operationId: internalRegistryRuntimeContext
+      description: Internal Backend workload only, requiring a verified peer certificate and a current human Core token with core.registry.use, root view and recursive use. Returns the exact active revision graph and effective bindings for read-only diagnostics; never returns secret values, creates a grant or constitutes an execution receipt. Not routed to browsers by the BFF.
+      security: [{ AccessToken: [] }]
+      parameters:
+        - { name: resource_id, in: path, required: true, schema: { type: integer, format: int64, minimum: 1 } }
+        - { name: revision_id, in: path, required: true, schema: { type: integer, format: int64, minimum: 1 } }
+      responses:
+        '200': { description: Internal runtime graph without job or grant identity }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /me/analysis-profile:
     get:
       operationId: getPersonalAnalysisProfile

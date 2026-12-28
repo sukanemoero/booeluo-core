@@ -30,6 +30,31 @@ module Core
       render json: ExecutionGrant.redeem!(authorization.delete_prefix("Bearer "), peer_cert: peer_cert)
     end
 
+    # Internal, workload-authenticated diagnostics, not a delegation endpoint.
+    # Do not allow the BFF/browser to retrieve unredacted transport references.
+    def runtime_context
+      NativeExecutionMedia.peer!(request.env["puma.peercert"])
+      authorization = request.authorization
+      raise Oidc::Error unless authorization&.match?(/\ABearer [^ ]{1,8192}\z/)
+      raise Registry::Invalid unless request.query_parameters.empty? &&
+        request.raw_post.empty?
+      claims = Oidc.new.access_token(authorization.delete_prefix("Bearer "), scope: "core.registry.use")
+      actor = Identity.user_for(claims)
+      authenticated = Identity.verified(claims)
+      raise ActiveRecord::RecordNotFound unless actor&.is_member_or_higher?
+      ids = %i[resource_id revision_id].map do |key|
+        raw = params[key]
+        raise ActiveRecord::RecordNotFound unless raw.is_a?(String) &&
+          raw.match?(/\A[1-9][0-9]{0,18}\z/) && raw.to_i < 2**63
+        raw.to_i
+      end
+      resource_id, revision_id = ids
+      raise ActiveRecord::RecordNotFound unless Resource.permitted(actor, "view", authenticated: authenticated).exists?(id: resource_id)
+      graph = Snapshot.new(actor, authenticated: authenticated).active!(resource_id)
+      return problem("revision_changed", :conflict) unless graph.first.id == revision_id
+      render json: ExecutionGrant.runtime_context(graph)
+    end
+
     def check_authorization
       verify_workload_peer!
       return if performed?
