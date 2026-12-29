@@ -457,6 +457,118 @@ class CoreRegistryAcceptance < Minitest::Test
     Core::Oidc.define_singleton_method(:new, oidc_constructor) if oidc_constructor
   end
 
+  def test_shared_cross_language_registry_contract_cases
+    fixture_path = Rails.root.join("test/core/fixtures/registry_contract_cases.json")
+    cases = JSON.parse(fixture_path.read).fetch("cases")
+    prev = ENV["CORE_ALLOW_LOOPBACK_HTTP"]
+    cases.each do |c|
+      ENV["CORE_ALLOW_LOOPBACK_HTTP"] = c["allow_loopback_http"] ? "1" : "0"
+      if c.fetch("valid")
+        validated = Core::RegistryConfig.validate!(c.fetch("kind"), c.fetch("settings"))
+        assert_equal c.fetch("settings"), validated, "expected valid case #{c['name']}"
+      else
+        assert_raises(Core::Registry::Invalid, "expected invalid case #{c['name']}") do
+          Core::RegistryConfig.validate!(c.fetch("kind"), c.fetch("settings"))
+        end
+      end
+    end
+  ensure
+    prev.nil? ? ENV.delete("CORE_ALLOW_LOOPBACK_HTTP") : ENV["CORE_ALLOW_LOOPBACK_HTTP"] = prev
+  end
+
+  def test_tls_ref_ownership_and_idempotent_activation_and_counts
+    conn_a, rev_a = @registry.create!(name: "ConnA", kind: "connection", settings: connection_settings("a"))
+    ref_a = rev_a.settings.fetch("credential_ref")
+
+    # Cannot bind ConnA's credential_ref into ConnB's tls_ca_ref.
+    assert_raises(Core::Registry::Invalid) do
+      @registry.create!(name: "ConnB", kind: "connection",
+        settings: connection_settings("b").merge("tls_ca_ref" => ref_a))
+    end
+    conn_b, _ = @registry.create!(name: "ConnB", kind: "connection", settings: connection_settings("b"))
+    assert_raises(Core::Registry::Invalid) do
+      @registry.revise!(conn_b.id, generation: 0,
+        settings: connection_settings("b").merge("tls_ca_ref" => ref_a))
+    end
+
+    # Activation is idempotent: repeat activation does NOT bump generation or emit duplicate audit rows.
+    res1, changed1 = @registry.activate_with_status!(conn_a.id, generation: 0, revision_id: rev_a.id)
+    assert_equal true, changed1
+    assert_equal 1, res1.generation
+    audits_after_first = Core::AuditEvent.where(resource_id: conn_a.id, action: "activate").count
+    res2, changed2 = @registry.activate_with_status!(conn_a.id, generation: 1, revision_id: rev_a.id)
+    assert_equal false, changed2
+    assert_equal 1, res2.generation
+    assert_equal audits_after_first, Core::AuditEvent.where(resource_id: conn_a.id, action: "activate").count
+    # Stale generation remains fenced even when targeting the already-active revision.
+    assert_raises(Core::Registry::Stale) do
+      @registry.activate_with_status!(conn_a.id, generation: 0, revision_id: rev_a.id)
+    end
+
+    # effective_permissions_for atomically includes kind, archived, owner_id, and credential_ref.
+    eff = @registry.effective_permissions_for(conn_a.id)
+    assert_equal "connection", eff[:kind]
+    assert_equal false, eff[:archived]
+    assert_equal ref_a, eff[:credential_ref]
+  end
+
+  def test_search_profile_contract_and_personal_search_default
+    _, conn = @registry.create!(name: "OpenRouter", kind: "connection", settings: connection_settings.merge(
+      "provider" => "openrouter", "capabilities" => %w[embeddings rerank]
+    ))
+    _, embed_model = @registry.create!(name: "Embed", kind: "model", dependency_id: conn.id, settings: {
+      "model_code" => "google/gemini-embedding-2", "capabilities" => ["embeddings"], "modalities" => ["text"]
+    })
+    _, rerank_model = @registry.create!(name: "Rerank", kind: "model", dependency_id: conn.id, settings: {
+      "model_code" => "nvidia/nemotron-3.5-rerank-8b:free", "capabilities" => ["rerank"], "modalities" => ["text"]
+    })
+    # Search profile with rerank enabled requires a rerank binding.
+    assert_raises(Core::Registry::Invalid) do
+      @registry.create!(name: "Bad Search", kind: "profile", settings: {
+        "workflow_contract" => "search", "workflow_version" => 1,
+        "search_config" => { "rerank" => { "enabled" => true, "candidate_limit" => 20, "return_limit" => 5, "failure_policy" => "required" } }
+      }, bindings: [{ "model_revision_id" => embed_model.id, "role" => "query_embedding", "priority" => 0 }])
+    end
+
+    search_profile, search_rev = @registry.create!(name: "My Search Profile", kind: "profile", settings: {
+      "workflow_contract" => "search", "workflow_version" => 1,
+      "search_config" => {
+        "target_representation" => "embedding",
+        "query_modalities" => ["text"],
+        "default_top_k" => 20,
+        "rerank" => { "enabled" => true, "candidate_limit" => 50, "return_limit" => 10, "failure_policy" => "required" }
+      }
+    }, bindings: [
+      { "model_revision_id" => embed_model.id, "role" => "query_embedding", "priority" => 0 },
+      { "model_revision_id" => rerank_model.id, "role" => "rerank", "priority" => 0 }
+    ])
+    @registry.activate!(search_profile.id, generation: 0, revision_id: search_rev.id)
+
+    # Personal Search Profile default is independent of Analysis Profile default and enforces workflow_contract.
+    analysis_prefs = Core::AnalysisPreferences.new(@owner)
+    search_prefs = Core::SearchPreferences.new(@owner)
+    assert_raises(Core::Registry::Invalid) do
+      analysis_prefs.update!(generation: 0, resource_id: search_profile.id, revision_id: search_rev.id)
+    end
+    saved = search_prefs.update!(generation: 0, resource_id: search_profile.id, revision_id: search_rev.id)
+    assert_equal({ generation: 1, state: "ready", profile: { resource_id: search_profile.id, revision_id: search_rev.id, name: "My Search Profile" } }, saved)
+    assert_equal "unset", analysis_prefs.read.fetch(:state)
+  end
+
+  def test_ollama_native_default_capabilities_cannot_bypass_rerank_or_image_embed
+    _, ollama_conn = @registry.create!(name: "OllamaNoCaps", kind: "connection", settings: connection_settings.merge(
+      "endpoint" => "https://ollama.invalid", "provider" => "ollama", "dialect" => "ollama_native"
+    ))
+    assert_raises(Core::Registry::Invalid) do
+      @registry.create!(name: "OllamaRerank", kind: "model", dependency_id: ollama_conn.id,
+        settings: { "model_code" => "rerank:latest", "capabilities" => ["rerank"] })
+    end
+    assert_raises(Core::Registry::Invalid) do
+      @registry.create!(name: "OllamaImageEmbed", kind: "model", dependency_id: ollama_conn.id,
+        settings: { "model_code" => "llava:latest", "capabilities" => ["embeddings"], "modalities" => ["image"] })
+    end
+  end
+
   private
 
   def graph

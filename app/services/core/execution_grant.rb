@@ -36,7 +36,7 @@ module Core
       end
     end
 
-    def self.redeem!(token, peer_cert: nil)
+    def self.redeem!(token, peer_cert: nil, allow_historical: false)
       raise Unavailable unless configured?
 
       claims = Oidc.new.execution_token(token, scope: SCOPE)
@@ -60,7 +60,14 @@ module Core
       raise ActiveRecord::RecordNotFound unless actor&.is_member_or_higher?
 
       ExecutionRedemption.transaction do
-        graph = Snapshot.new(actor, authenticated: Identity.verified(claims)).active!(resource_id, lock: true)
+        snapshot = Snapshot.new(actor, authenticated: Identity.verified(claims))
+        graph = if allow_historical
+          nodes = snapshot.use!([revision_id], lock: true)
+          raise ActiveRecord::RecordNotFound unless nodes.first.resource_id == resource_id
+          nodes
+        else
+          snapshot.active!(resource_id, lock: true)
+        end
         unless graph.first.id == revision_id && %w[profile strategy].include?(graph.first.kind)
           raise ActiveRecord::RecordNotFound
         end
@@ -82,7 +89,7 @@ module Core
       raise Replayed
     end
 
-    def self.authorize_pinned!(subject_issuer:, subject_id:, revision_ids:, job_id:)
+    def self.authorize_pinned!(subject_issuer:, subject_id:, revision_ids:, job_id:, issued_at: nil)
       checked_at = Time.current.utc.iso8601
       epoch = AuthzOutboxEvent.maximum(:id) || 0
       unless subject_issuer.is_a?(String) && subject_id.is_a?(String) &&
@@ -97,21 +104,36 @@ module Core
 
       account = Account.find_by(user_id: identity.user_id)
       return { authorized: false, reason: "account_inactive", checked_at: checked_at, authz_epoch: epoch } unless account&.state == "active"
+      if issued_at.is_a?(Integer) && account.tokens_not_before && issued_at < account.tokens_not_before
+        return { authorized: false, reason: "session_revoked", checked_at: checked_at, authz_epoch: epoch }
+      end
 
       actor = User.find_by(id: identity.user_id)
       return { authorized: false, reason: "user_inactive", checked_at: checked_at, authz_epoch: epoch } unless actor&.is_member_or_higher?
 
-      # Historic pins are allowed even if a newer revision is active; only check
-      # that every pinned resource is non-archived and actor currently holds 'use'.
-      pinned = Revision.where(id: revision_ids.uniq).pluck(:id, :resource_id)
-      if pinned.length != revision_ids.uniq.length
+      # Historic pins are allowed even if a newer revision is active; check that
+      # every pinned resource is non-archived, actor currently holds 'use', and
+      # each pinned revision remains compliant with current registry policy.
+      pinned_revisions = Revision.where(id: revision_ids.uniq).to_a
+      if pinned_revisions.length != revision_ids.uniq.length
         return { authorized: false, reason: "revision_missing", checked_at: checked_at, authz_epoch: epoch }
       end
-      resource_ids = pinned.map(&:last).uniq
+      resource_ids = pinned_revisions.map(&:resource_id).uniq
 
       permitted_ids = Resource.permitted(actor, "use").where(id: resource_ids).pluck(:id)
       unless (resource_ids - permitted_ids).empty?
         return { authorized: false, reason: "permission_revoked", checked_at: checked_at, authz_epoch: epoch }
+      end
+
+      begin
+        pinned_revisions.each do |rev|
+          validated = RegistryConfig.validate!(rev.kind, rev.settings)
+          if rev.kind == "connection" && validated["enabled"] == false
+            return { authorized: false, reason: "connection_disabled", checked_at: checked_at, authz_epoch: epoch }
+          end
+        end
+      rescue Registry::Invalid
+        return { authorized: false, reason: "policy_invalid", checked_at: checked_at, authz_epoch: epoch }
       end
 
       { authorized: true, reason: "ok", checked_at: checked_at, authz_epoch: epoch }
@@ -160,13 +182,20 @@ module Core
       profile.fetch(:bindings).map do |binding|
         model = by_id.fetch(binding.fetch("model_revision_id"))
         model_settings = model.fetch(:settings)
-        # Precedence: model defaults -> model max_output_tokens -> profile overrides -> binding overrides
-        model_defaults = (model_settings["default_params"].is_a?(Hash) ? model_settings["default_params"] : {}).dup
-        model_defaults = model_defaults.merge(model_settings.slice("max_output_tokens"))
+        # Precedence: model max_output_tokens ceiling -> model default_params -> profile overrides -> binding overrides
+        model_defaults = model_settings.slice("max_output_tokens")
+        if model_settings["default_params"].is_a?(Hash)
+          model_defaults = model_defaults.merge(model_settings["default_params"])
+        end
+        binding_overrides = binding.fetch("overrides", {})
         parameters = model_defaults
           .merge(profile.fetch(:settings).fetch("overrides", {}))
-          .merge(binding.fetch("overrides", {}))
-        binding.merge("effective_parameters" => parameters)
+          .merge(binding_overrides.slice("temperature", "top_p", "max_output_tokens"))
+        projected = binding.merge("effective_parameters" => parameters)
+        if binding_overrides["routing"].is_a?(Hash)
+          projected["effective_routing"] = binding_overrides["routing"]
+        end
+        projected
       end
     end
 

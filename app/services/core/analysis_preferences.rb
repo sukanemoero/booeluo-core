@@ -58,6 +58,8 @@ module Core
       root = Snapshot.new(@actor, authenticated: @authenticated).active!(resource_id, lock: lock).first
       raise ActiveRecord::RecordNotFound unless root.kind == "profile" &&
         Resource.permitted(@actor, "view", authenticated: @authenticated).exists?(id: resource_id)
+      contract = root.settings["workflow_contract"]
+      raise Registry::Invalid unless contract.nil? || contract == "analysis"
       root
     end
 

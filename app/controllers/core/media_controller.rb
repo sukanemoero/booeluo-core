@@ -217,7 +217,9 @@ module Core
       end
       body = request.request_parameters
       ids = body["post_ids"]
-      unless body.keys == ["post_ids"] && ids.is_a?(Array) && ids.length.between?(1, 64) &&
+      include_metadata = body["include_metadata"]
+      valid_keys = body.keys == ["post_ids"] || (body.keys.sort == %w[include_metadata post_ids] && [true, false].include?(include_metadata))
+      unless valid_keys && ids.is_a?(Array) && ids.length.between?(1, 64) &&
           ids.uniq == ids && ids.all? { |id| id.is_a?(Integer) && id.between?(1, 2**63 - 1) }
         return render json: { error: { code: "invalid_request" } }, status: :unprocessable_entity
       end
@@ -227,7 +229,12 @@ module Core
       rescue ActiveRecord::RecordNotFound, NativeExecutionMedia::Conflict
         nil
       end
-      render json: { schema_version: 1, items: items }
+      payload = { schema_version: 1, items: items }
+      if include_metadata
+        valid_ids = items.map { |item| item.fetch("post_id") }
+        payload[:metadata] = NativeExecutionMedia.metadata_for(@actor, valid_ids)
+      end
+      render json: payload
     end
 
     def original

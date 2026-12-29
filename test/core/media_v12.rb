@@ -347,6 +347,102 @@ class CoreMediaV12Acceptance < Minitest::Test
     assert_equal false, check.call(native).fetch("authorized")
   end
 
+  def test_two_image_compare_slot_binding_and_batch_metadata
+    boundary = "----CompareSlotBoundary"
+    png_b = (PNG + "\x00".b).b
+    c1 = @http.post("https://core.invalid/core/v1/ingestions",
+      "HTTP_AUTHORIZATION" => "Bearer #{api_token('core.uploads.write')}",
+      "HTTP_IDEMPOTENCY_KEY" => "cmp-a",
+      "CONTENT_TYPE" => "multipart/form-data; boundary=#{boundary}",
+      input: multipart_body(boundary, PNG, tags: "alpha_tag", rating: "safe"))
+    c2 = @http.post("https://core.invalid/core/v1/ingestions",
+      "HTTP_AUTHORIZATION" => "Bearer #{api_token('core.uploads.write')}",
+      "HTTP_IDEMPOTENCY_KEY" => "cmp-b",
+      "CONTENT_TYPE" => "multipart/form-data; boundary=#{boundary}",
+      input: multipart_body(boundary, png_b, tags: "beta_tag", rating: "safe"))
+    assert_equal 201, c1.status
+    assert_equal 201, c2.status
+    p1 = JSON.parse(c1.body).fetch("post_id")
+    p2 = JSON.parse(c2.body).fetch("post_id")
+
+    # Batch analysis-sources with include_metadata returns width/height/rating/tags.
+    meta_res = @http.post("https://core.invalid/core/v1/analysis-sources",
+      "HTTP_AUTHORIZATION" => "Bearer #{api_token('core.library.read')}",
+      "CONTENT_TYPE" => "application/json",
+      input: JSON.generate(post_ids: [p1, p2], include_metadata: true))
+    assert_equal 200, meta_res.status, meta_res.body
+    meta_doc = JSON.parse(meta_res.body)
+    assert_equal 2, meta_doc.fetch("items").size
+    assert_equal ["alpha_tag"], meta_doc.dig("metadata", p1.to_s, "tags")
+    assert_equal 20, meta_doc.dig("metadata", p1.to_s, "width")
+    assert_equal 30, meta_doc.dig("metadata", p1.to_s, "height")
+
+    src1, src2 = meta_doc.fetch("items")
+    registry = Core::Registry.new(@user)
+    _, conn = registry.create!(name: "CmpConn", kind: "connection", settings: {
+      "protocol" => "https-json", "endpoint" => "https://example.invalid/v1", "credential_ref" => "security:fixture",
+      "provider" => "openrouter", "dialect" => "openai_v1", "auth" => "bearer", "capabilities" => ["vision"] })
+    _, model = registry.create!(name: "CmpModel", kind: "model", dependency_id: conn.id,
+      settings: { "model_code" => "fixture", "capabilities" => ["vision"], "modalities" => ["text", "image"] })
+    profile, rev = registry.create!(name: "CmpProfile", kind: "profile", settings: {},
+      bindings: [{ "model_revision_id" => model.id, "role" => "compare", "priority" => 0 }])
+    registry.activate!(profile.id, generation: 0, revision_id: rev.id)
+
+    job_id = SecureRandom.uuid
+    workload = "spiffe://security.example.internal/workload/backend"
+    cert = OpenSSL::X509::Certificate.new
+    cert.version = 2
+    cert.serial = 2
+    cert.subject = OpenSSL::X509::Name.parse("/CN=backend")
+    cert.issuer = cert.subject
+    cert.public_key = @key.public_key
+    cert.not_before = Time.now - 60
+    cert.not_after = Time.now + 3600
+    ef = OpenSSL::X509::ExtensionFactory.new
+    ef.subject_certificate = cert
+    ef.issuer_certificate = cert
+    cert.add_extension(ef.create_extension("subjectAltName", "URI:#{workload}"))
+    cert.sign(@key, OpenSSL::Digest::SHA256.new)
+
+    now = Time.now.to_i
+    token = JWT.encode({ "iss" => @issuer, "sub" => "media-sub", "aud" => "core-execution", "iat" => now,
+      "exp" => now + 45, "jti" => SecureRandom.uuid, "client_id" => "backend-fixture",
+      "scope" => "core.registry.execute", "core_resource_id" => profile.id, "core_revision_id" => rev.id,
+      "core_job_id" => job_id, "acr" => "aal2", "act" => { "sub" => workload } },
+      @key, "RS256", kid: "media-kid", typ: "at+jwt")
+    snap = JSON.parse(@http.post("https://core.invalid/core/v1/execution-snapshot",
+      "HTTP_AUTHORIZATION" => "Bearer #{token}", "puma.peercert" => cert).body)
+    human = api_token("core.library.read core.registry.use")
+
+    bind_res = @http.post("https://core.invalid/core/v1/execution-media/#{job_id}",
+      "HTTP_AUTHORIZATION" => "Bearer #{human}", "puma.peercert" => cert,
+      "CONTENT_TYPE" => "application/json",
+      input: JSON.generate(snapshot_id: snap.fetch("snapshot_id"), source: src1, secondary_source: src2))
+    assert_equal 200, bind_res.status, bind_res.body
+    assert_equal src2.fetch("post_id"), JSON.parse(bind_res.body).dig("secondary_source", "post_id")
+
+    orig_sec = @http.get("https://core.invalid/core/v1/execution-media/#{job_id}/original?slot=secondary",
+      "puma.peercert" => cert)
+    assert_equal 200, orig_sec.status
+    assert_equal png_b, orig_sec.body.b
+
+    auth_payload = {
+      subject_issuer: @issuer, subject_id: "media-sub",
+      revision_ids: snap.fetch("revisions").map { |r| r.fetch("id") },
+      job_id: job_id, native_snapshot_id: snap.fetch("snapshot_id"),
+      native_source: src1, secondary_native_source: src2
+    }
+    check_res = @http.post("https://core.invalid/core/v1/execution-authorization/check",
+      "puma.peercert" => cert, "CONTENT_TYPE" => "application/json", input: JSON.generate(auth_payload))
+    assert_equal true, JSON.parse(check_res.body).fetch("authorized")
+
+    # Deleting secondary post invalidates the two-image Compare authorization!
+    Post.where(id: p2).update_all(status: "deleted")
+    check_after = @http.post("https://core.invalid/core/v1/execution-authorization/check",
+      "puma.peercert" => cert, "CONTENT_TYPE" => "application/json", input: JSON.generate(auth_payload))
+    assert_equal false, JSON.parse(check_after.body).fetch("authorized")
+  end
+
   private
 
   def api_token(scope, subject: "media-sub", acr: "aal2")

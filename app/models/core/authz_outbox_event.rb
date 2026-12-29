@@ -9,6 +9,7 @@ module Core
       account.suspended
       identity.unlinked
       group.member_removed
+      source.invalidated
     ].freeze
 
     def self.emit!(event_type, resource_id: nil, user_id: nil, group_id: nil, generation: nil)

@@ -33,7 +33,8 @@ module Core
         registry_bearer_writes: true, registry_acl_api: true,
         library_api: true, execution_authz_check: true,
         native_execution_media: ExecutionGrant.configured? && ExecutionGrant.require_peer_san?,
-        personal_analysis_profile: true }
+        personal_analysis_profile: true,
+        personal_search_profile: true }
     end
 
     def readiness
@@ -55,11 +56,17 @@ module Core
       kind = params[:kind]
       query = params[:q]
       state = params[:state]
+      workflow_contract = params[:workflow_contract]
       raise Registry::Invalid if kind && !Resource::KINDS.include?(kind)
       raise Registry::Invalid if query && !(query.is_a?(String) && query.length.between?(1, 120) && !query.match?(/[[:cntrl:]]/))
+      if workflow_contract
+        raise Registry::Invalid unless RegistryConfig::WORKFLOW_CONTRACTS.include?(workflow_contract)
+        raise Registry::Invalid if kind && kind != "profile"
+      end
 
       rows = viewable(include_archived: state == "archived")
       rows = rows.where(kind: kind) if kind
+      rows = rows.where(kind: "profile") if workflow_contract && !kind
       rows = rows.where("name ILIKE ?", "%#{Resource.sanitize_sql_like(query)}%") if query
       rows = case state
       when nil then rows
@@ -68,7 +75,33 @@ module Core
       when "archived" then rows.where.not(archived_at: nil)
       else raise Registry::Invalid
       end
-      render json: page(rows) { |resource| summary(resource) }
+      if workflow_contract
+        contract_sql = if workflow_contract == "search"
+          "COALESCE(rev.settings->>'workflow_contract', 'analysis') = 'search'"
+        else
+          "COALESCE(rev.settings->>'workflow_contract', 'analysis') = 'analysis'"
+        end
+        rows = rows.where(<<~SQL)
+          EXISTS (
+            SELECT 1 FROM core_revisions rev
+            WHERE rev.id = COALESCE(
+              core_resources.active_revision_id,
+              (SELECT MAX(r2.id) FROM core_revisions r2 WHERE r2.resource_id = core_resources.id)
+            )
+            AND #{contract_sql}
+          )
+        SQL
+      end
+      total = rows.count
+      paged = rows.where(rows.arel_table[:id].gt(cursor_id)).order(:id).limit(51).to_a
+      items = paged.first(50)
+      creds_by_id = preload_credentials(items)
+      contracts_by_id = preload_profile_contracts(items)
+      render json: {
+        items: items.map { |resource| summary(resource, creds_by_id: creds_by_id, contracts_by_id: contracts_by_id) },
+        next: (items.last.id.to_s if paged.length > 50),
+        total: total
+      }
     end
 
     def show
@@ -77,23 +110,22 @@ module Core
     end
 
     def history
-      resources = viewable(include_archived: true).where(id: resource_id)
-      rows = Revision.find_by_sql(<<~SQL)
-        SELECT revision.id, revision.resource_id, revision.kind, revision.created_at
-        FROM (#{resources.select(:id).to_sql}) allowed
-        LEFT JOIN LATERAL (
-          SELECT id, resource_id, kind, created_at FROM core_revisions
-          WHERE resource_id = allowed.id AND id > #{cursor_id}
-          ORDER BY id LIMIT 51
-        ) revision ON TRUE
-        ORDER BY revision.id
-      SQL
-      raise ActiveRecord::RecordNotFound if rows.empty?
-
-      result = page_items(rows.select(&:id)) do |revision|
-        revision.as_json(only: [:id, :resource_id, :kind, :created_at])
+      order = params[:order].presence || "asc"
+      raise Registry::Invalid unless %w[asc desc].include?(order)
+      resource = viewable(include_archived: true).find(resource_id)
+      scope = Revision.where(resource_id: resource.id)
+      total = scope.count
+      scoped = if order == "desc"
+        (cursor_id > 0 ? scope.where("id < ?", cursor_id) : scope).order(id: :desc)
+      else
+        scope.where("id > ?", cursor_id).order(id: :asc)
       end
-      render json: result
+      rows = scoped.select(:id, :resource_id, :kind, :created_by, :created_at).limit(51).to_a
+      result = page_items(rows) do |revision|
+        revision.as_json(only: [:id, :resource_id, :kind, :created_by, :created_at])
+          .merge("is_active" => resource.active_revision_id == revision.id)
+      end
+      render json: result.merge(total: total)
     end
 
     def revision
@@ -148,6 +180,19 @@ module Core
         resource_id: body["resource_id"], revision_id: body["revision_id"])
     end
 
+    def search_profile
+      raise Registry::Invalid unless request.query_parameters.empty?
+      render json: search_preferences.read
+    end
+
+    def update_search_profile
+      raise Registry::Invalid unless request.query_parameters.empty?
+      body = body_params(%w[generation resource_id revision_id])
+      raise Registry::Invalid unless body.keys.sort == %w[generation resource_id revision_id]
+      render json: search_preferences.update!(generation: body["generation"],
+        resource_id: body["resource_id"], revision_id: body["revision_id"])
+    end
+
     def create
       body = body_params(%w[kind name settings dependency_id bindings])
       resource, revision = registry.create!(name: body["name"], kind: body["kind"],
@@ -170,9 +215,9 @@ module Core
 
     def activate
       body = body_params(%w[generation revision_id])
-      resource = registry.activate!(resource_id, generation: body["generation"],
+      resource, changed = registry.activate_with_status!(resource_id, generation: body["generation"],
         revision_id: body["revision_id"])
-      render json: summary(resource)
+      render json: summary(resource).merge(changed: changed)
     end
 
     def archive
@@ -240,7 +285,7 @@ module Core
 
         scope = if %w[create update revise activate archive update_permissions].include?(action_name)
           "core.registry.write"
-        elsif %w[resolve snapshot analysis_profile update_analysis_profile].include?(action_name)
+        elsif %w[resolve snapshot analysis_profile update_analysis_profile search_profile update_search_profile].include?(action_name)
           "core.registry.use"
         else
           "core.registry.read"
@@ -271,13 +316,46 @@ module Core
       { settings: body["settings"], dependency_id: body["dependency_id"], bindings: body.fetch("bindings", []) }
     end
 
-    def summary(resource)
+    def summary(resource, creds_by_id: nil, contracts_by_id: nil)
       data = resource.as_json(only: [:id, :kind, :name, :generation, :active_revision_id, :archived_at])
       if resource.kind == "connection"
-        owned = ResourceCredential.find_by(resource_id: resource.id)
+        owned = creds_by_id ? creds_by_id[resource.id] : ResourceCredential.find_by(resource_id: resource.id)
         data["credential_ref"] = owned.credential_ref if owned
+      elsif resource.kind == "profile"
+        contract_info = contracts_by_id ? contracts_by_id[resource.id] : preload_profile_contracts([resource])[resource.id]
+        if contract_info
+          data["workflow_contract"] = contract_info[:workflow_contract] if contract_info[:workflow_contract]
+          data["workflow_version"] = contract_info[:workflow_version] if contract_info[:workflow_version]
+        end
       end
       data
+    end
+
+    def preload_credentials(resources)
+      conn_ids = resources.select { |r| r.kind == "connection" }.map(&:id)
+      return {} if conn_ids.empty?
+      ResourceCredential.where(resource_id: conn_ids).index_by(&:resource_id)
+    end
+
+    def preload_profile_contracts(resources)
+      profiles = resources.select { |r| r.kind == "profile" }
+      return {} if profiles.empty?
+      active_ids = profiles.filter_map(&:active_revision_id)
+      missing_resource_ids = profiles.select { |p| p.active_revision_id.nil? }.map(&:id)
+      latest_ids = if missing_resource_ids.any?
+        Revision.where(resource_id: missing_resource_ids).group(:resource_id).maximum(:id).values
+      else
+        []
+      end
+      rev_ids = (active_ids + latest_ids).uniq
+      return {} if rev_ids.empty?
+      revs = Revision.where(id: rev_ids).select(:id, :resource_id, :settings).index_by(&:resource_id)
+      revs.transform_values do |rev|
+        {
+          workflow_contract: rev.settings["workflow_contract"],
+          workflow_version: rev.settings["workflow_version"]
+        }
+      end
     end
 
     def viewable(include_archived: false)
@@ -286,6 +364,10 @@ module Core
 
     def analysis_preferences
       AnalysisPreferences.new(@actor, authenticated: @authenticated)
+    end
+
+    def search_preferences
+      SearchPreferences.new(@actor, authenticated: @authenticated)
     end
 
     def resolver

@@ -158,6 +158,36 @@ class CoreExecutionAcceptance < Minitest::Test
     ENV.delete("CORE_EXECUTION_REQUIRE_PEER_SAN")
   end
 
+  def test_historical_revision_redemption_and_default_params_precedence
+    # Create a model whose default_params.max_output_tokens (48) is lower than model ceiling (128).
+    conn_rev = Core::Revision.where(kind: "connection").last
+    _, prec_model = @registry.create!(name: "PrecModel", kind: "model", dependency_id: conn_rev.id,
+      settings: { "model_code" => "prec", "context_window" => 256, "max_output_tokens" => 128,
+        "default_params" => { "max_output_tokens" => 48, "temperature" => 0.4 } })
+    _, newer_profile_rev = @registry.revise!(@profile.id, generation: @profile.reload.generation,
+      settings: {}, bindings: [{ "model_revision_id" => prec_model.id, "role" => "primary", "priority" => 0 }])
+    @registry.activate!(@profile.id, generation: @profile.reload.generation, revision_id: newer_profile_rev.id)
+
+    # Normal redemption for the old (non-active) @profile_revision fails 404.
+    old_claims = { "core_resource_id" => @profile.id, "core_revision_id" => @profile_revision.id, "jti" => "hist-1" }
+    assert_equal 404, redeem(signed(old_claims)).status
+
+    # Explicit historical_retry redemption succeeds for the exact pinned historical revision without substituting active.
+    hist_res = @http.post("https://core.invalid/core/v1/execution-snapshot",
+      "HTTP_AUTHORIZATION" => "Bearer #{signed(old_claims.merge("jti" => "hist-2"))}",
+      "CONTENT_TYPE" => "application/json",
+      input: JSON.generate(mode: "historical_retry"))
+    assert_equal 200, hist_res.status, hist_res.body
+    hist_doc = JSON.parse(hist_res.body)
+    assert_equal @profile_revision.id, hist_doc.fetch("root_revision_id")
+
+    # Active newer revision preserves default_params.max_output_tokens (48), not overwritten by ceiling (128).
+    new_claims = { "core_resource_id" => @profile.id, "core_revision_id" => newer_profile_rev.id, "jti" => "prec-1" }
+    new_res = redeem(signed(new_claims))
+    assert_equal 200, new_res.status, new_res.body
+    assert_equal 48, JSON.parse(new_res.body).fetch("effective_bindings").first.dig("effective_parameters", "max_output_tokens")
+  end
+
   private
 
   def signed(overrides = {}, header_overrides = {})

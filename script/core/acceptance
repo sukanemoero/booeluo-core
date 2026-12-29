@@ -22,7 +22,7 @@ gid=$(id -g)
 "$podman" run --detach --rm --pull=never --name "$pg" --network=none --read-only \
   --cap-drop=all --security-opt=no-new-privileges --userns=keep-id --user "$uid:$gid" \
   --tmpfs /pgdata:rw,nosuid,nodev,size=384m,mode=1777 \
-  -v "$scratch/socket:/socket:rw,z" -v "$PWD/db/structure.sql:/legacy.sql:ro" \
+  -v "$scratch/socket:/socket:rw,z" -v "$PWD/db/structure.sql:/legacy.sql:ro,z" \
   --entrypoint sh "$pg_image" -ec '
     initdb -D /pgdata/db -U coretest --no-locale --encoding=UTF8 --auth-local=trust --auth-host=reject >/dev/null
     exec postgres -D /pgdata/db -c listen_addresses= -c unix_socket_directories=/socket -c unix_socket_permissions=0700
@@ -119,5 +119,5 @@ fi
 "$podman" run --rm --pull=never --network=none --read-only --image-volume=ignore \
   --cap-drop=all --security-opt=no-new-privileges --userns=keep-id --user "$uid:$gid" \
   --tmpfs /pgdata:rw,nosuid,nodev,noexec,size=128m,mode=1777 \
-  -v "$PWD/test/core/postgres_mtls.sh:/postgres_mtls.sh:ro" \
+  -v "$PWD/test/core/postgres_mtls.sh:/postgres_mtls.sh:ro,z" \
   --entrypoint sh "$pg_image" /postgres_mtls.sh

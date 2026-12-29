@@ -3,6 +3,8 @@ module Core
     class Invalid < StandardError; end
     class Stale < StandardError; end
 
+    TLS_REF_KEYS = %w[tls_policy_ref tls_ca_ref tls_client_cert_ref tls_client_key_ref].freeze
+
     def initialize(actor, authenticated: nil)
       @actor = actor
       @authenticated = authenticated
@@ -20,6 +22,7 @@ module Core
             actor_id: @actor.id,
             approved_ref: approved_credential_ref
           )
+          validate_owned_tls_refs!(settings, allocated_cred.credential_ref)
           settings = settings.merge("credential_ref" => allocated_cred.credential_ref)
         end
         revision = append!(resource, settings, dependency_id, bindings)
@@ -47,6 +50,7 @@ module Core
           if settings.key?("credential_ref") && settings["credential_ref"] != owned.credential_ref
             invalid!
           end
+          validate_owned_tls_refs!(settings, owned.credential_ref)
           settings = settings.merge("credential_ref" => owned.credential_ref)
         end
         revision = append!(resource, settings, dependency_id, bindings, requiring: permission)
@@ -57,15 +61,24 @@ module Core
     end
 
     def activate!(id, generation:, revision_id:)
+      resource, _changed = activate_with_status!(id, generation: generation, revision_id: revision_id)
+      resource
+    end
+
+    def activate_with_status!(id, generation:, revision_id:)
       change!(id, "edit", generation) do |resource|
         invalid! unless positive_id?(revision_id)
 
         revision = Revision.find_by!(resource_id: resource.id, id: revision_id)
         permission = permitted("edit").where(id: resource.id)
-        @snapshot.use!([revision.id], lock: true, requiring: permission)
+        graph = @snapshot.use!([revision.id], lock: true, requiring: permission)
+        validate_graph_policy!(graph)
+        if resource.active_revision_id == revision.id
+          next [resource, false]
+        end
         resource.update!(active_revision_id: revision.id, generation: resource.generation + 1)
         audit!(resource, "activate", revision.id)
-        resource
+        [resource, true]
       end
     end
 
@@ -232,8 +245,11 @@ module Core
         end
       end
 
-      {
+      result = {
         resource_id: resource.id,
+        kind: resource.kind,
+        archived: resource.archived_at.present?,
+        owner_id: resource.owner_id,
         user_id: subject_id,
         active: active,
         is_owner: is_owner,
@@ -241,6 +257,11 @@ module Core
         provenance: provenance,
         dependencies: dependencies
       }
+      if resource.kind == "connection"
+        owned = ResourceCredential.find_by(resource_id: resource.id)
+        result[:credential_ref] = owned.credential_ref if owned
+      end
+      result
     end
 
     def authorize_use!(revision)
@@ -309,6 +330,9 @@ module Core
 
       attributes = { resource_id: resource.id, kind: resource.kind, settings: settings,
         created_by: @actor.id, dependency_id: dependency_id }
+      if resource.kind == "connection" && settings["credential_version"].is_a?(Integer)
+        attributes[:credential_version] = settings["credential_version"]
+      end
       attributes[:id] = id if id
       Revision.create!(attributes)
     end
@@ -327,15 +351,12 @@ module Core
       models_by_role = bindings.map { |binding| binding.values_at("role", "model_revision_id") }
       invalid! unless priorities.uniq == priorities && models_by_role.uniq == models_by_role
 
-      models = dependencies!(bindings.pluck("model_revision_id"), "model", requiring: requiring)
-      by_id = models.index_by(&:id)
+      graph = @snapshot.use!(bindings.pluck("model_revision_id"), lock: true, requiring: requiring)
+      roots = graph.select { |node| node[:snapshot_depth].zero? }
+      raise ActiveRecord::RecordNotFound unless roots.all? { |root| root.kind == "model" }
+      by_id = graph.index_by(&:id)
       invalid! if bindings.none? { |binding| binding.fetch("required", true) }
-      bindings.each do |binding|
-        overrides = binding.fetch("overrides", {})
-        RegistryConfig.validate_parameters!(overrides)
-        effective = settings.fetch("overrides", {}).merge(overrides)
-        RegistryConfig.validate_overrides!({ "overrides" => effective }, [by_id.fetch(binding.fetch("model_revision_id"))])
-      end
+      validate_profile_bindings!(settings, bindings, by_id)
       id = Revision.with_connection do |connection|
         connection.select_value("SELECT nextval(pg_get_serial_sequence('core_revisions', 'id'))")
       end
@@ -343,6 +364,87 @@ module Core
         ProfileBinding.create!(binding.merge("profile_revision_id" => id))
       end
       id
+    end
+
+    def validate_profile_bindings!(settings, bindings, by_id)
+      contract = settings["workflow_contract"]
+      roles = bindings.map { |b| b.fetch("role") }
+      if contract == "search"
+        invalid! unless (roles - RegistryConfig::SEARCH_ROLES).empty?
+        if settings.dig("search_config", "rerank", "enabled") == true
+          invalid! unless roles.include?("rerank")
+        end
+      elsif contract == "analysis"
+        invalid! unless (roles - RegistryConfig::ANALYSIS_ROLES).empty?
+      end
+
+      bindings.each do |binding|
+        model = by_id.fetch(binding.fetch("model_revision_id"))
+        conn = model.dependency_id ? by_id[model.dependency_id] : nil
+        model_settings = RegistryConfig.validate!("model", model.settings)
+        conn_settings = conn ? RegistryConfig.validate!("connection", conn.settings) : nil
+        overrides = binding.fetch("overrides", {})
+        RegistryConfig.validate_binding_overrides!(overrides,
+          model_settings: model_settings, connection_settings: conn_settings)
+        effective = settings.fetch("overrides", {}).merge(overrides.slice("temperature", "top_p", "max_output_tokens"))
+        RegistryConfig.validate_overrides!({ "overrides" => effective }, [model])
+
+        role = binding.fetch("role")
+        caps = Array(model_settings["capabilities"])
+        mods = Array(model_settings["modalities"])
+        if contract == "search"
+          if role == "rerank"
+            invalid! unless caps.include?("rerank")
+          else
+            invalid! unless caps.include?("embeddings")
+            req_mods = Array(settings.dig("search_config", "query_modalities"))
+            if role == "query_embedding" && req_mods.any? && mods.any?
+              invalid! unless (req_mods - mods).empty?
+            end
+          end
+        elsif contract == "analysis"
+          if %w[embedding semantic affective subject region_embedding enriched].include?(role) && caps.any?
+            invalid! unless caps.include?("embeddings")
+          elsif role == "vision" && caps.any?
+            invalid! unless (caps & %w[vision chat]).any?
+          elsif role == "content_rating" && caps.any?
+            invalid! unless (caps & %w[content_rating vision chat]).any?
+          elsif role == "region_detect" && caps.any?
+            invalid! unless (caps & %w[regions vision chat]).any?
+          elsif role == "compare" && caps.any?
+            invalid! unless (caps & %w[vision chat]).any?
+          end
+        end
+      end
+    end
+
+    def validate_graph_policy!(graph)
+      by_id = graph.index_by(&:id)
+      graph.each do |node|
+        validated = RegistryConfig.validate!(node.kind, node.settings)
+        case node.kind
+        when "connection"
+          if validated["protocol"] != "http-json"
+            owned = ResourceCredential.find_by(resource_id: node.resource_id)
+            if owned
+              invalid! if validated["credential_ref"] != owned.credential_ref
+              validate_owned_tls_refs!(validated, owned.credential_ref)
+            end
+          end
+        when "model"
+          conn = by_id.fetch(node.dependency_id)
+          RegistryConfig.validate_connection_capabilities!(validated, RegistryConfig.validate!("connection", conn.settings))
+        when "profile"
+          validate_profile_bindings!(validated, Snapshot.bindings(node), by_id)
+        end
+      end
+    end
+
+    def validate_owned_tls_refs!(settings, owned_ref)
+      TLS_REF_KEYS.each do |key|
+        next unless settings.key?(key)
+        invalid! unless settings[key] == owned_ref
+      end
     end
 
     def dependencies!(ids, kind, requiring:)

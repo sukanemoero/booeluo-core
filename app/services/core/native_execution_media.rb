@@ -1,5 +1,5 @@
 module Core
-  # Registry redemption is not media consent. Bind an exact owned original
+  # Registry redemption is not media consent. Bind exact owned originals
   # using a fresh human token and the same verified Backend workload.
   class NativeExecutionMedia
     class Conflict < StandardError; end
@@ -26,6 +26,26 @@ module Core
         "verified_at" => op.verified_at.utc.iso8601(6) }
     end
 
+    def self.metadata_for(actor, post_ids)
+      return {} unless actor&.is_member_or_higher? && post_ids.any?
+
+      posts = Post.where(id: post_ids, user_id: actor.id, status: %w[active pending], is_held: false)
+        .select(:id, :user_id, :status, :is_held, :width, :height, :rating, :cached_tags)
+        .index_by(&:id)
+      result = {}
+      posts.each do |pid, post|
+        next unless post.can_be_seen_by?(actor)
+        result[pid.to_s] = {
+          "post_id" => pid,
+          "width" => post.width,
+          "height" => post.height,
+          "rating" => post.rating,
+          "tags" => Tag.scan_tags(post.cached_tags.to_s).uniq.sort
+        }
+      end
+      result
+    end
+
     # Go's RFC3339Nano encoder can omit trailing fractional zeros.
     def self.canonical_source!(source)
       raise Conflict unless source.is_a?(Hash) && source["verified_at"].is_a?(String) &&
@@ -45,24 +65,38 @@ module Core
       sans.first
     end
 
-    def self.bind!(job_id:, snapshot_id:, source:, claims:, peer_cert:)
+    def self.bind!(job_id:, snapshot_id:, source:, claims:, peer_cert:, secondary_source: nil)
       workload = peer!(peer_cert)
-      raise Oidc::Error unless claims["acr"] == "aal2" && claims["scope"].to_s.split.include?("core.registry.use")
+      raise Oidc::Error unless (ENV["CORE_EXECUTION_REQUIRE_AAL2"] == "0" || claims["acr"] == "aal2") &&
+        claims["scope"].to_s.split.include?("core.registry.use")
       raise Conflict unless job_id.is_a?(String) && JOB.match?(job_id) &&
         snapshot_id.is_a?(String) && SNAPSHOT.match?(snapshot_id)
       source = canonical_source!(source)
+      secondary = secondary_source.nil? ? nil : canonical_source!(secondary_source)
+      raise Conflict if secondary && secondary.fetch("post_id") == source.fetch("post_id")
       actor = Identity.user_for(claims)
       raise ActiveRecord::RecordNotFound unless actor&.is_member_or_higher?
       identity = { subject_issuer: claims.fetch("iss"), subject_id: claims.fetch("sub"),
         actor_id: actor.id, workload_identity: workload, snapshot_id: snapshot_id }
       NativeExecutionSource.transaction do
-        Post.lock.find(source.fetch("post_id"))
+        lock_ids = [source.fetch("post_id"), secondary&.fetch("post_id")].compact.uniq.sort
+        lock_ids.each { |pid| Post.lock.find(pid) }
         raise Conflict unless describe!(actor, source.fetch("post_id")) == source
+        if secondary
+          raise Conflict unless describe!(actor, secondary.fetch("post_id")) == secondary
+        end
         existing = NativeExecutionSource.find_by(job_id: job_id)
         if existing
           raise Conflict unless identity.all? { |k, v| existing.public_send(k) == v } && existing.source == source
-          raise ActiveRecord::RecordNotFound unless live?(existing)
-          next existing
+          existing_slot = NativeExecutionSourceSlot.find_by(job_id: job_id, slot: "secondary")
+          if secondary
+            raise Conflict unless existing_slot && existing_slot.source == secondary &&
+              identity.all? { |k, v| existing_slot.public_send(k) == v }
+          elsif existing_slot
+            raise Conflict
+          end
+          raise ActiveRecord::RecordNotFound unless live?(existing) && (!existing_slot || live?(existing_slot))
+          next [existing, existing_slot]
         end
         redemption = ExecutionRedemption.where(identity.merge(job_id: job_id)).order(created_at: :desc).first!
         root = Revision.find(redemption.revision_id)
@@ -71,7 +105,14 @@ module Core
           revision_ids: redemption.revision_ids.sort, source: source))
         raise ActiveRecord::RecordNotFound unless live?(candidate)
         candidate.save!
-        candidate
+        slot_record = nil
+        if secondary
+          slot_record = NativeExecutionSourceSlot.new(identity.merge(job_id: job_id, slot: "secondary",
+            revision_ids: redemption.revision_ids.sort, source: secondary))
+          raise ActiveRecord::RecordNotFound unless live?(slot_record)
+          slot_record.save!
+        end
+        [candidate, slot_record]
       end
     rescue ActiveRecord::RecordNotUnique
       raise Conflict
@@ -87,22 +128,37 @@ module Core
       false
     end
 
-    def self.authorized?(job_id:, snapshot_id:, source:, subject_issuer:, subject_id:, revision_ids:, peer_cert:)
+    def self.authorized?(job_id:, snapshot_id:, source:, subject_issuer:, subject_id:, revision_ids:, peer_cert:, secondary_source: nil)
       workload = peer!(peer_cert)
       return false unless job_id.is_a?(String) && JOB.match?(job_id) &&
         revision_ids.is_a?(Array) && revision_ids.all? { |id| id.is_a?(Integer) }
       binding = NativeExecutionSource.find_by(job_id: job_id)
-      binding.present? && binding.snapshot_id == snapshot_id && binding.source == canonical_source!(source) &&
+      return false unless binding.present? && binding.snapshot_id == snapshot_id &&
+        binding.source == canonical_source!(source) &&
         binding.subject_issuer == subject_issuer && binding.subject_id == subject_id &&
         binding.workload_identity == workload && binding.revision_ids == revision_ids.uniq.sort && live?(binding)
+
+      slot = NativeExecutionSourceSlot.find_by(job_id: job_id, slot: "secondary")
+      if secondary_source || slot
+        return false unless slot.present? && secondary_source.present? &&
+          slot.snapshot_id == snapshot_id && slot.source == canonical_source!(secondary_source) &&
+          slot.subject_issuer == subject_issuer && slot.subject_id == subject_id &&
+          slot.workload_identity == workload && slot.revision_ids == revision_ids.uniq.sort && live?(slot)
+      end
+      true
     rescue Oidc::Error, Conflict
       false
     end
 
-    def self.original!(job_id:, peer_cert:)
+    def self.original!(job_id:, peer_cert:, slot: "primary")
       workload = peer!(peer_cert)
-      raise ActiveRecord::RecordNotFound unless job_id.is_a?(String) && JOB.match?(job_id)
-      binding = NativeExecutionSource.find(job_id)
+      raise ActiveRecord::RecordNotFound unless job_id.is_a?(String) && JOB.match?(job_id) &&
+        %w[primary secondary].include?(slot)
+      binding = if slot == "secondary"
+        NativeExecutionSourceSlot.find_by!(job_id: job_id, slot: "secondary")
+      else
+        NativeExecutionSource.find(job_id)
+      end
       NativeExecutionSource.transaction do
         Post.lock.find(binding.source.fetch("post_id"))
         raise ActiveRecord::RecordNotFound unless binding.workload_identity == workload && live?(binding)

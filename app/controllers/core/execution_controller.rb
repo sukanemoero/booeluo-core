@@ -26,8 +26,20 @@ module Core
       authorization = request.authorization
       raise Oidc::Error unless authorization&.match?(/\ABearer [^ ]{1,8192}\z/)
 
+      allow_historical = false
+      if request.raw_post.to_s.present?
+        raise Registry::Invalid unless request.media_type == "application/json"
+        body = request.request_parameters
+        raise Registry::Invalid unless body.keys == ["mode"] && body["mode"] == "historical_retry"
+        allow_historical = true
+      end
+
       peer_cert = request.env["puma.peercert"]
-      render json: ExecutionGrant.redeem!(authorization.delete_prefix("Bearer "), peer_cert: peer_cert)
+      render json: ExecutionGrant.redeem!(
+        authorization.delete_prefix("Bearer "),
+        peer_cert: peer_cert,
+        allow_historical: allow_historical
+      )
     end
 
     # Internal, workload-authenticated diagnostics, not a delegation endpoint.
@@ -68,12 +80,14 @@ module Core
         subject_issuer: body["subject_issuer"],
         subject_id: body["subject_id"],
         revision_ids: body["revision_ids"],
-        job_id: body["job_id"]
+        job_id: body["job_id"],
+        issued_at: body["issued_at"]
       )
-      if body.key?("native_source") || NativeExecutionMedia.bound?(body["job_id"])
+      if body.key?("native_source") || body.key?("secondary_native_source") || NativeExecutionMedia.bound?(body["job_id"])
         native = result.fetch(:authorized) && NativeExecutionMedia.authorized?(
           job_id: body["job_id"], snapshot_id: body["native_snapshot_id"],
-          source: body["native_source"], subject_issuer: body["subject_issuer"],
+          source: body["native_source"], secondary_source: body["secondary_native_source"],
+          subject_issuer: body["subject_issuer"],
           subject_id: body["subject_id"], revision_ids: body["revision_ids"],
           peer_cert: request.env["puma.peercert"])
         result = result.merge(authorized: native, native_source_authorized: native,
@@ -89,15 +103,24 @@ module Core
 
       claims = Oidc.new.access_token(authorization.delete_prefix("Bearer "), scope: "core.library.read")
       body = request.request_parameters
-      return problem("invalid_request", :unprocessable_entity) unless body.keys.sort == %w[snapshot_id source]
-      binding = NativeExecutionMedia.bind!(job_id: params[:job_id], snapshot_id: body["snapshot_id"],
-        source: body["source"], claims: claims, peer_cert: request.env["puma.peercert"])
-      render json: { job_id: binding.job_id, snapshot_id: binding.snapshot_id, source: binding.source,
+      allowed_keys = body.keys.sort
+      unless allowed_keys == %w[snapshot_id source] || allowed_keys == %w[secondary_source snapshot_id source]
+        return problem("invalid_request", :unprocessable_entity)
+      end
+      binding, slot = NativeExecutionMedia.bind!(
+        job_id: params[:job_id], snapshot_id: body["snapshot_id"],
+        source: body["source"], secondary_source: body["secondary_source"],
+        claims: claims, peer_cert: request.env["puma.peercert"]
+      )
+      payload = { job_id: binding.job_id, snapshot_id: binding.snapshot_id, source: binding.source,
         native_source_authorized: true }
+      payload[:secondary_source] = slot.source if slot
+      render json: payload
     end
 
     def original_media
-      source, bytes = NativeExecutionMedia.original!(job_id: params[:job_id], peer_cert: request.env["puma.peercert"])
+      slot = params[:slot].presence || "primary"
+      source, bytes = NativeExecutionMedia.original!(job_id: params[:job_id], peer_cert: request.env["puma.peercert"], slot: slot)
       response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
       response.headers["X-Content-Type-Options"] = "nosniff"
       response.headers["X-Booeluo-SHA256"] = source.fetch("sha256")

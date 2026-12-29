@@ -40,6 +40,8 @@ Rails.application.routes.draw do
     get "readiness", action: :readiness
     get "me/analysis-profile", action: :analysis_profile
     post "me/analysis-profile", action: :update_analysis_profile
+    get "me/search-profile", action: :search_profile
+    post "me/search-profile", action: :update_search_profile
     get "principals", action: :principals
     get "resources", action: :index
     post "resources", action: :create
