@@ -87,6 +87,27 @@ class CoreRegistryAcceptance < Minitest::Test
     assert_equal 1, Core::ProfileBinding.where(profile_revision_id: profile_revision.id).count
   end
 
+  def test_connection_endpoint_policy_contract
+    %w[public private_approved].each do |policy|
+      config = connection_settings.merge("endpoint_policy" => policy)
+      assert_equal config, Core::RegistryConfig.validate!("connection", config)
+    end
+    assert_raises(Core::Registry::Invalid) do
+      Core::RegistryConfig.validate!("connection", connection_settings.merge("endpoint_policy" => "unknown"))
+    end
+    previous = ENV["CORE_ALLOW_LOOPBACK_HTTP"]
+    begin
+      ENV["CORE_ALLOW_LOOPBACK_HTTP"] = "1"
+      config = { "protocol" => "http-json", "endpoint" => "http://127.0.0.1:11434" }
+      assert_equal config, Core::RegistryConfig.validate!("connection", config)
+      assert_raises(Core::Registry::Invalid) do
+        Core::RegistryConfig.validate!("connection", config.merge("endpoint_policy" => "public"))
+      end
+    ensure
+      ENV["CORE_ALLOW_LOOPBACK_HTTP"] = previous
+    end
+  end
+
   def test_ollama_native_connection_validation
     config = connection_settings.merge("endpoint" => "https://ollama.invalid", "provider" => "ollama",
       "dialect" => "ollama_native", "capabilities" => %w[vision embeddings])

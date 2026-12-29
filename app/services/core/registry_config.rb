@@ -31,6 +31,7 @@ module Core
           fields!(settings, %w[protocol endpoint], CONNECTION_FIELDS)
           invalid! if %w[credential_ref credential_version tls_policy_ref tls_policy_version tls_ca_ref tls_client_cert_ref tls_client_key_ref].any? { |key| settings.key?(key) }
           invalid! if settings.fetch("auth", "bearer") != "bearer"
+          invalid! if settings["endpoint_policy"] == "public"
           endpoint = settings.fetch("endpoint")
           validate_loopback_http!(endpoint)
         else
