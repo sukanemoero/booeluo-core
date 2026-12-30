@@ -324,7 +324,7 @@ paths:
         - { name: tags, in: query, schema: { type: string } }
         - { name: rating, in: query, schema: { type: string, enum: [s, q, e] } }
       responses:
-        '200': { description: Authorized items with sort, collection and a nullable next cursor }
+        '200': { description: "Authorized items with sort, collection and a nullable next cursor" }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '503': { description: Visibility scan budget exhausted }
