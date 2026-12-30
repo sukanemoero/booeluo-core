@@ -59,11 +59,36 @@ class CoreMediaV12Acceptance < Minitest::Test
     res = @http.get("https://core.invalid/core/v1/readiness")
     assert_equal 200, res.status
     assert_equal true, JSON.parse(res.body).fetch("ingestion")
+    assert_equal true, JSON.parse(res.body).fetch("ingestion_enabled")
 
     ENV["CORE_DIRECT_INGESTION"] = "0"
     res2 = @http.get("https://core.invalid/core/v1/readiness")
     assert_equal 200, res2.status
     assert_equal false, JSON.parse(res2.body).fetch("ingestion")
+    assert_equal false, JSON.parse(res2.body).fetch("ingestion_enabled")
+
+    ENV["CORE_DIRECT_INGESTION"] = "1"
+    Core::IngestionWorkers.define_singleton_method(:configured?) { false }
+    unavailable = JSON.parse(@http.get("https://core.invalid/core/v1/readiness").body)
+    assert_equal true, unavailable.fetch("ingestion_enabled")
+    assert_equal false, unavailable.fetch("ingestion")
+
+    [nil, "invalid"].each do |setting|
+      ENV["CORE_DIRECT_INGESTION"] = setting
+      unknown = JSON.parse(@http.get("https://core.invalid/core/v1/readiness").body)
+      refute unknown.key?("ingestion_enabled")
+      assert_equal false, unknown.fetch("ingestion")
+    end
+  end
+
+  def test_visible_window_counts_only_authorized_rows
+    # Exercise the production keyset loop with a hidden prefix spanning a batch.
+    scope = Post.from("(SELECT generate_series(1, 40) AS id) AS posts")
+    controller = Core::MediaController.new
+    newest = controller.send(:visible_post_window, scope, 2, false) { |row| row.id <= 5 }
+    assert_equal [5, 4, 3], newest.map(&:id)
+    oldest = controller.send(:visible_post_window, scope, 2, true) { |row| row.id >= 39 }
+    assert_equal [39, 40], oldest.map(&:id)
   end
 
   def test_bearer_ingestion_original_readback_and_additive_writeback
@@ -116,6 +141,13 @@ class CoreMediaV12Acceptance < Minitest::Test
       "HTTP_AUTHORIZATION" => "Bearer #{api_token("core.library.read", subject: "media-other-sub")}")
     assert_equal 200, other.status
     assert_empty JSON.parse(other.body).fetch("items")
+    cursor = created.fetch("ingestion_id")
+    foreign = @http.get("https://core.invalid/core/v1/ingestions?before=#{cursor}",
+      "HTTP_AUTHORIZATION" => "Bearer #{api_token("core.library.read", subject: "media-other-sub")}")
+    assert_equal 404, foreign.status
+    mixed = @http.get("https://core.invalid/core/v1/ingestions?idempotency_key=ing-001&before=#{cursor}",
+      "HTTP_AUTHORIZATION" => "Bearer #{read_token}")
+    assert_equal 400, mixed.status
     history = @http.get("https://core.invalid/core/v1/ingestions",
       "HTTP_AUTHORIZATION" => "Bearer #{read_token}")
     refute_includes history.body, "request_key"
@@ -364,6 +396,37 @@ class CoreMediaV12Acceptance < Minitest::Test
     assert_equal 201, c2.status
     p1 = JSON.parse(c1.body).fetch("post_id")
     p2 = JSON.parse(c2.body).fetch("post_id")
+
+    receipts = lambda do |query|
+      response = @http.get("https://core.invalid/core/v1/ingestions?#{query}",
+        "HTTP_AUTHORIZATION" => "Bearer #{api_token('core.library.read')}")
+      assert_equal 200, response.status, response.body
+      JSON.parse(response.body)
+    end
+    recent = receipts.call("limit=1")
+    assert_equal 1, recent.fetch("items").size
+    assert_equal recent.dig("items", 0, "ingestion_id"), recent.fetch("next")
+    older = receipts.call("limit=1&before=#{recent.fetch('next')}")
+    assert_nil older.fetch("next")
+    assert_equal [p1, p2].sort, [recent, older].map { |r| r.dig("items", 0, "post_id") }.sort
+
+    posts = lambda do |query|
+      response = @http.get("https://core.invalid/core/v1/posts?#{query}",
+        "HTTP_AUTHORIZATION" => "Bearer #{api_token('core.library.read')}")
+      assert_equal 200, response.status, response.body
+      JSON.parse(response.body)
+    end
+    PostVote.create!(user_id: @user.id, post_id: p1, score: 3)
+    PostVote.create!(user_id: @user.id, post_id: p2, score: 1)
+    favorites = posts.call("collection=favorites&limit=1")
+    assert_equal [p1], favorites.fetch("items").pluck("id")
+    assert_nil favorites.fetch("next")
+    # Existing fixtures can have explicit IDs above the current sequence.
+    first = posts.call("sort=newest&limit=1&after=#{p2 + 1}")
+    assert_equal [p2], first.fetch("items").pluck("id")
+    assert_equal p2.to_s, first.fetch("next")
+    assert_equal p1, posts.call("limit=1&after=#{p2}").dig("items", 0, "id")
+    assert_equal p2, posts.call("sort=oldest&limit=1&after=#{p1}").dig("items", 0, "id")
 
     # Batch analysis-sources with include_metadata returns width/height/rating/tags.
     meta_res = @http.post("https://core.invalid/core/v1/analysis-sources",

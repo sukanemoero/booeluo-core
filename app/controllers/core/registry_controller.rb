@@ -46,7 +46,10 @@ module Core
         SQL
       end
       ingestion_ready = IngestionGate.available? && IngestionWorkers.ready?
-      render json: { registry: database, ingestion: ingestion_ready },
+      # Only an explicit opt-out distinguishes an intentionally disabled pipeline
+      # from a missing setting or an enabled pipeline with unhealthy workers.
+      enabled = { "1" => true, "0" => false }[ENV["CORE_DIRECT_INGESTION"]]
+      render json: { registry: database, ingestion: ingestion_ready, ingestion_enabled: enabled }.compact,
         status: database ? :ok : :service_unavailable
     rescue ActiveRecord::ConnectionNotEstablished, ActiveRecord::StatementInvalid
       problem("database_unavailable", :service_unavailable)
@@ -220,6 +223,12 @@ module Core
       render json: summary(resource).merge(changed: changed)
     end
 
+    def pause_state
+      body = body_params(%w[generation paused])
+      resource = registry.set_paused!(resource_id, generation: body["generation"], paused: body["paused"])
+      render json: summary(resource)
+    end
+
     def archive
       body = body_params(%w[generation])
       resource = registry.archive!(resource_id, generation: body["generation"])
@@ -283,7 +292,7 @@ module Core
       @actor = if authorization.present?
         return unauthorized unless authorization.match?(/\ABearer [^ ]{1,8192}\z/)
 
-        scope = if %w[create update revise activate archive update_permissions].include?(action_name)
+        scope = if %w[create update revise activate pause_state archive update_permissions].include?(action_name)
           "core.registry.write"
         elsif %w[resolve snapshot analysis_profile update_analysis_profile search_profile update_search_profile].include?(action_name)
           "core.registry.use"
@@ -317,7 +326,7 @@ module Core
     end
 
     def summary(resource, creds_by_id: nil, contracts_by_id: nil)
-      data = resource.as_json(only: [:id, :kind, :name, :generation, :active_revision_id, :archived_at])
+      data = resource.as_json(only: [:id, :kind, :name, :generation, :active_revision_id, :archived_at, :paused])
       if resource.kind == "connection"
         owned = creds_by_id ? creds_by_id[resource.id] : ResourceCredential.find_by(resource_id: resource.id)
         data["credential_ref"] = owned.credential_ref if owned

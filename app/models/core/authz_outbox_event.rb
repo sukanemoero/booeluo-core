@@ -6,6 +6,8 @@ module Core
       grant.granted
       grant.revoked
       resource.archived
+      resource.paused
+      resource.resumed
       account.suspended
       identity.unlinked
       group.member_removed

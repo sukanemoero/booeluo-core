@@ -17,6 +17,9 @@ module Core
       allowed = Core::Grant.where(permission: permission)
       grants = allowed.where(user_id: user.id).or(allowed.where(group_id: groups))
       permitted = where(owner_id: user.id).or(where(id: grants.select(:resource_id))).where(active.arel.exists)
+      # A pause applies to every historical dependency as well as the active revision.
+      # View and management must remain available so an owner can investigate and resume.
+      permitted = permitted.where(paused: false) if permission == "use"
       include_archived && permission == "view" ? permitted : permitted.where(archived_at: nil)
     end
   end

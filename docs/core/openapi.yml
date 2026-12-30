@@ -36,6 +36,19 @@ paths:
       responses:
         '200':
           description: Registry database reachable and registry table present
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [registry, ingestion]
+                properties:
+                  registry: { type: boolean }
+                  ingestion:
+                    type: boolean
+                    description: Direct ingestion gate and workers ready. This does not attest to a file scan.
+                  ingestion_enabled:
+                    type: boolean
+                    description: Explicit direct ingestion setting. Omitted when missing or invalid. Only false indicates intentional disablement.
         '503': { $ref: '#/components/responses/Error' }
   /runtime-context/{resource_id}/{revision_id}:
     get:
@@ -287,6 +300,29 @@ paths:
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
+  /resources/{id}/pause-state:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+    post:
+      operationId: setResourcePause
+      description: Requires manage and core.registry.write for bearer access. Blocks new use and the next live authorization of every pinned dependency. Does not recall dispatched requests or replay jobs on resume.
+      security: [{ BrowserSession: [], CSRF: [] }, { AccessToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [generation, paused]
+              additionalProperties: false
+              properties:
+                generation: { type: integer, minimum: 0 }
+                paused: { type: boolean }
+      responses:
+        '200': { $ref: '#/components/responses/Resource' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /resources/{id}/activation:
     parameters:
       - $ref: '#/components/parameters/ResourceId'
@@ -311,18 +347,44 @@ paths:
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
+  /posts:
+    get:
+      operationId: listCorePosts
+      description: Omit after for the first page. Reuse next with identical filters. Favorites are the caller's native score-3 votes. Visibility is checked before counting the next item.
+      security: [{ AccessToken: [] }, { BrowserSession: [] }]
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 40 } }
+        - { name: after, in: query, schema: { type: string, pattern: '^[1-9][0-9]*$' } }
+        - { name: sort, in: query, schema: { type: string, enum: [newest, oldest], default: newest } }
+        - { name: collection, in: query, schema: { type: string, enum: [all, favorites], default: all } }
+        - { name: tags, in: query, schema: { type: string } }
+        - { name: rating, in: query, schema: { type: string, enum: [s, q, e] } }
+      responses:
+        '200': { description: "Authorized items with sort, collection and a nullable next cursor" }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '503': { description: Visibility scan budget exhausted }
   /ingestions:
     get:
       operationId: listCoreIngestions
       description: List recent ingestions owned by the authenticated account, or reconcile the exact caller-supplied idempotency key without exposing stored key hashes. A pending receipt is not proof of publication.
       security: [{ AccessToken: [] }, { BrowserSession: [] }]
       parameters:
+        - name: before
+          in: query
+          description: Previous page's next ingestion UUID. Omit on the first page and for exact lookups.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          description: History only. Omit for exact lookups.
+          schema: { type: integer, minimum: 1, maximum: 50, default: 50 }
         - name: idempotency_key
           in: query
           required: false
           schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[a-zA-Z0-9._:-]{1,128}$' }
       responses:
-        '200': { description: Owned receipts (at most one for exact key lookup) }
+        '200': { description: Owned receipts with nullable next cursor for history or one exact lookup result at most }
+        '404': { $ref: '#/components/responses/Error' }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
     post:
@@ -654,6 +716,7 @@ components:
         name: { type: string }
         generation: { type: integer, minimum: 0 }
         active_revision_id: { type: [integer, 'null'], minimum: 1 }
+        paused: { type: boolean, description: Resource-wide execution hold independent of active revision }
         archived_at: { type: [string, 'null'], format: date-time }
         credential_ref:
           type: string
