@@ -126,6 +126,13 @@ class CoreMediaV12Acceptance < Minitest::Test
       "HTTP_AUTHORIZATION" => "Bearer #{api_token("core.library.read", subject: "media-other-sub")}")
     assert_equal 200, other.status
     assert_empty JSON.parse(other.body).fetch("items")
+    cursor = created.fetch("ingestion_id")
+    foreign = @http.get("https://core.invalid/core/v1/ingestions?before=#{cursor}",
+      "HTTP_AUTHORIZATION" => "Bearer #{api_token("core.library.read", subject: "media-other-sub")}")
+    assert_equal 404, foreign.status
+    mixed = @http.get("https://core.invalid/core/v1/ingestions?idempotency_key=ing-001&before=#{cursor}",
+      "HTTP_AUTHORIZATION" => "Bearer #{read_token}")
+    assert_equal 400, mixed.status
     history = @http.get("https://core.invalid/core/v1/ingestions",
       "HTTP_AUTHORIZATION" => "Bearer #{read_token}")
     refute_includes history.body, "request_key"
@@ -374,6 +381,19 @@ class CoreMediaV12Acceptance < Minitest::Test
     assert_equal 201, c2.status
     p1 = JSON.parse(c1.body).fetch("post_id")
     p2 = JSON.parse(c2.body).fetch("post_id")
+
+    receipts = lambda do |query|
+      response = @http.get("https://core.invalid/core/v1/ingestions?#{query}",
+        "HTTP_AUTHORIZATION" => "Bearer #{api_token('core.library.read')}")
+      assert_equal 200, response.status, response.body
+      JSON.parse(response.body)
+    end
+    recent = receipts.call("limit=1")
+    assert_equal 1, recent.fetch("items").size
+    assert_equal recent.dig("items", 0, "ingestion_id"), recent.fetch("next")
+    older = receipts.call("limit=1&before=#{recent.fetch('next')}")
+    assert_nil older.fetch("next")
+    assert_equal [p1, p2].sort, [recent, older].map { |r| r.dig("items", 0, "post_id") }.sort
 
     posts = lambda do |query|
       response = @http.get("https://core.invalid/core/v1/posts?#{query}",

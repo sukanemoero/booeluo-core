@@ -334,12 +334,21 @@ paths:
       description: List recent ingestions owned by the authenticated account, or reconcile the exact caller-supplied idempotency key without exposing stored key hashes. A pending receipt is not proof of publication.
       security: [{ AccessToken: [] }, { BrowserSession: [] }]
       parameters:
+        - name: before
+          in: query
+          description: Previous page's next ingestion UUID. Omit on the first page and for exact lookups.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          description: History only. Omit for exact lookups.
+          schema: { type: integer, minimum: 1, maximum: 50, default: 50 }
         - name: idempotency_key
           in: query
           required: false
           schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[a-zA-Z0-9._:-]{1,128}$' }
       responses:
-        '200': { description: Owned receipts (at most one for exact key lookup) }
+        '200': { description: Owned receipts with nullable next cursor for history or one exact lookup result at most }
+        '404': { $ref: '#/components/responses/Error' }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
     post:

@@ -133,10 +133,15 @@ module Core
       authenticate!(scope: "core.library.read")
       return if performed?
 
+      # History needs only the receipt projection, never the original or preview bytes.
       scope = Ingestion.where(user_id: @actor.id)
+        .select(:id, :created_at, :post_id, :sha256, :byte_count, :file_ext, :tags, :rating)
       # Reconcile an uncertain response by the caller's exact key, not by
       # scanning a bounded history page or exposing stored request-key hashes.
       if params.key?(:idempotency_key)
+        if params.key?(:before) || params.key?(:limit)
+          return render json: { error: { code: "invalid_receipt_query" } }, status: :bad_request
+        end
         key = params[:idempotency_key]
         unless key.is_a?(String) && key.match?(/\A[a-zA-Z0-9._:-]{1,128}\z/)
           return render json: { error: { code: "invalid_idempotency_key" } }, status: :bad_request
@@ -145,9 +150,25 @@ module Core
         return render json: { items: op ? [ingestion_json(op).merge(idempotency_key: key)] : [] }
       end
 
-      rows = scope.order(created_at: :desc).limit(50).to_a
+      requested = params.fetch(:limit, "50")
+      unless requested.is_a?(String) && requested.match?(/\A(?:[1-9]|[1-4][0-9]|50)\z/)
+        return render json: { error: { code: "invalid_receipt_limit" } }, status: :bad_request
+      end
+      if params.key?(:before)
+        cursor = params[:before]
+        unless cursor.is_a?(String) && cursor.match?(/\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z/)
+          return render json: { error: { code: "invalid_receipt_cursor" } }, status: :bad_request
+        end
+        # A foreign or expired cursor cannot authorize or anchor another user's history.
+        anchor = scope.find(cursor)
+        scope = scope.where("(created_at, id) < (?, ?)", anchor.created_at, anchor.id)
+      end
+      limit = requested.to_i
+      rows = scope.order(created_at: :desc, id: :desc).limit(limit + 1).to_a
+      page = rows.first(limit)
       render json: {
-        items: rows.map { |op| ingestion_json(op) }
+        items: page.map { |op| ingestion_json(op) },
+        next: (page.last.id if rows.size > limit)
       }
     end
 
