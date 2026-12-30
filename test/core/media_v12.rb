@@ -66,6 +66,16 @@ class CoreMediaV12Acceptance < Minitest::Test
     assert_equal false, JSON.parse(res2.body).fetch("ingestion")
   end
 
+  def test_visible_window_counts_only_authorized_rows
+    # Exercise the production keyset loop with a hidden prefix spanning a batch.
+    scope = Post.from("(SELECT generate_series(1, 40) AS id) AS posts")
+    controller = Core::MediaController.new
+    newest = controller.send(:visible_post_window, scope, 2, false) { |row| row.id <= 5 }
+    assert_equal [5, 4, 3], newest.map(&:id)
+    oldest = controller.send(:visible_post_window, scope, 2, true) { |row| row.id >= 39 }
+    assert_equal [39, 40], oldest.map(&:id)
+  end
+
   def test_bearer_ingestion_original_readback_and_additive_writeback
     upload_token = api_token("core.uploads.write")
     read_token = api_token("core.library.read")
@@ -364,6 +374,23 @@ class CoreMediaV12Acceptance < Minitest::Test
     assert_equal 201, c2.status
     p1 = JSON.parse(c1.body).fetch("post_id")
     p2 = JSON.parse(c2.body).fetch("post_id")
+
+    posts = lambda do |query|
+      response = @http.get("https://core.invalid/core/v1/posts?#{query}",
+        "HTTP_AUTHORIZATION" => "Bearer #{api_token('core.library.read')}")
+      assert_equal 200, response.status, response.body
+      JSON.parse(response.body)
+    end
+    PostVote.create!(user_id: @user.id, post_id: p1, score: 3)
+    PostVote.create!(user_id: @user.id, post_id: p2, score: 1)
+    favorites = posts.call("collection=favorites&limit=1")
+    assert_equal [p1], favorites.fetch("items").pluck("id")
+    assert_nil favorites.fetch("next")
+    first = posts.call("sort=newest&limit=1")
+    assert_equal [p2], first.fetch("items").pluck("id")
+    assert_equal p2.to_s, first.fetch("next")
+    assert_equal p1, posts.call("limit=1&after=#{p2}").dig("items", 0, "id")
+    assert_equal p2, posts.call("sort=oldest&limit=1&after=#{p1}").dig("items", 0, "id")
 
     # Batch analysis-sources with include_metadata returns width/height/rating/tags.
     meta_res = @http.post("https://core.invalid/core/v1/analysis-sources",

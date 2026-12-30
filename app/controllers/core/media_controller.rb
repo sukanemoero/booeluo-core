@@ -40,8 +40,21 @@ module Core
 
       limit = [[params.fetch(:limit, "40").to_i, 1].max, 100].min
       after_id = params.fetch(:after, "0").to_i
+      sort = params.fetch(:sort, "newest")
+      collection = params.fetch(:collection, "all")
+      unless %w[newest oldest].include?(sort) && %w[all favorites].include?(collection)
+        return render json: { error: { code: "invalid_post_filter" } }, status: :bad_request
+      end
+
+      oldest = sort == "oldest"
       scope = Post.where.not(status: "deleted")
-      scope = scope.where("id < ?", after_id) if after_id > 0
+      scope = scope.where(oldest ? "id > ?" : "id < ?", after_id) if after_id > 0
+      if collection == "favorites"
+        scope = scope.where(id: PostVote.where(user_id: @actor.id, score: 3).select(:post_id))
+      end
+      unless @actor.is_janitor_or_higher?
+        scope = scope.where("user_id = ? OR (status <> 'pending' AND is_held IS NOT TRUE)", @actor.id)
+      end
       rating = params[:rating].to_s
       scope = scope.where(rating: rating) if %w[s q e].include?(rating)
       tags_q = params[:tags].to_s.strip
@@ -53,13 +66,17 @@ module Core
           scope = scope.where("cached_tags LIKE ?", "%#{Post.sanitize_sql_like(clean)}%")
         end
       end
-      rows = scope.order(id: :desc).limit(limit + 1).to_a
-      visible = rows.select do |post|
+      visible = visible_post_window(scope, limit, oldest) do |post|
         post.can_be_seen_by?(@actor) &&
           !((post.is_pending? || post.is_held?) && post.user_id != @actor.id && !@actor.is_janitor_or_higher?)
       end
+      unless visible
+        return render json: { error: { code: "visibility_scan_limit" } }, status: :service_unavailable
+      end
+
       page = visible.first(limit)
       render json: {
+        sort: sort, collection: collection,
         items: page.map { |p| post_json(p) },
         next: (page.last.id.to_s if visible.length > limit)
       }
@@ -354,6 +371,27 @@ module Core
     end
 
     private
+
+    # The deployment can supply additional visibility rules in can_be_seen_by?.
+    # Look ahead by one *visible* row. Never publish a cursor for a hidden ID.
+    def visible_post_window(scope, limit, oldest)
+      result = []
+      window = scope.reorder(id: oldest ? :asc : :desc)
+      batch_size = [limit + 1, 32].max
+      64.times do
+        rows = window.limit(batch_size).to_a
+        rows.each do |post|
+          result << post if yield(post)
+          return result if result.size > limit
+        end
+        return result if rows.size < batch_size
+
+        window = scope.where(oldest ? "id > ?" : "id < ?", rows.last.id)
+          .reorder(id: oldest ? :asc : :desc)
+      end
+      # Avoid an unbounded scan under a restrictive custom visibility policy.
+      nil
+    end
 
     def bearer_request?
       request.authorization.present?
