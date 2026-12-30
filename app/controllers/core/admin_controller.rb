@@ -23,7 +23,8 @@ module Core
     end
 
     def accounts
-      rows = Account.order(:user_id).limit(200)
+      page = Account.where("user_id > ?", after_id).order(:user_id).limit(201).to_a
+      rows = page.first(200)
       users = User.where(id: rows.map(&:user_id)).index_by(&:id)
       identities = Identity.where(user_id: rows.map(&:user_id)).includes(:revocation).group_by(&:user_id)
       items = rows.map do |account|
@@ -41,7 +42,7 @@ module Core
           updated_at: account.updated_at
         }
       end
-      render json: { items: items }
+      render json: { items: items, next: (rows.last.user_id.to_s if page.size > 200) }
     end
 
     def suspend_account
@@ -49,6 +50,8 @@ module Core
       return if performed?
 
       user_id = path_id(params[:user_id])
+      return problem("self_suspension", :forbidden) if @actor.id == user_id
+
       account = Account.lock.find(user_id)
       if account.state == "active"
         Account.transaction do
@@ -78,7 +81,8 @@ module Core
     end
 
     def groups
-      rows = Group.order(:id).limit(200)
+      page = Group.where("id > ?", after_id).order(:id).limit(201).to_a
+      rows = page.first(200)
       memberships = Membership.where(group_id: rows.map(&:id)).group_by(&:group_id)
       users = User.where(id: memberships.values.flatten.map(&:user_id)).index_by(&:id)
       items = rows.map do |group|
@@ -87,7 +91,7 @@ module Core
         end
         { id: group.id, name: group.name, members: members }
       end
-      render json: { items: items }
+      render json: { items: items, next: (rows.last.id.to_s if page.size > 200) }
     end
 
     def create_group
@@ -168,6 +172,10 @@ module Core
       raise AccountOperator::Invalid unless (body.keys - allowed).empty?
 
       body
+    end
+
+    def after_id
+      params.key?(:after) ? path_id(params[:after]) : 0
     end
 
     def path_id(value)

@@ -84,6 +84,19 @@ module Core
 
     # Run only by an operator after fresh Security verification until an online
     # step-up adapter is agreed. There is no web route for ACL or archive writes.
+    def set_paused!(id, generation:, paused:)
+      invalid! unless [true, false].include?(paused)
+      change!(id, "manage", generation) do |resource|
+        if resource.paused != paused
+          resource.update!(paused: paused, generation: resource.generation + 1)
+          audit!(resource, paused ? "pause" : "resume")
+          AuthzOutboxEvent.emit!(paused ? "resource.paused" : "resource.resumed",
+            resource_id: resource.id, generation: resource.generation)
+        end
+        resource
+      end
+    end
+
     def archive!(id, generation:)
       change!(id, "delete", generation) do |resource|
         resource.update!(archived_at: Time.current, generation: resource.generation + 1)

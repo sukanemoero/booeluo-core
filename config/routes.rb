@@ -55,6 +55,7 @@ Rails.application.routes.draw do
       constraints: { id: /[1-9][0-9]{0,18}/, revision_id: /[1-9][0-9]{0,18}/ }
     post "resources/:id/revisions", action: :revise, constraints: { id: /[1-9][0-9]{0,18}/ }
     post "resources/:id/activation", action: :activate, constraints: { id: /[1-9][0-9]{0,18}/ }
+    post "resources/:id/pause-state", action: :pause_state, constraints: { id: /[1-9][0-9]{0,18}/ }
     post "resources/:id/archive", action: :archive, constraints: { id: /[1-9][0-9]{0,18}/ }
     get "resources/:id/permissions", action: :permissions, constraints: { id: /[1-9][0-9]{0,18}/ }
     get "resources/:id/effective-permissions", action: :effective_permissions, constraints: { id: /[1-9][0-9]{0,18}/ }

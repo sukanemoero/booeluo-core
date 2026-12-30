@@ -21,6 +21,24 @@ class CoreRegistryAcceptance < Minitest::Test
     @db.rollback_transaction if @db&.transaction_open?
   end
 
+  def test_resource_pause_is_a_generation_checked_transitive_hold
+    connection, _, _, _, _, _, strategy, selected = graph
+    assert_raises(ActiveRecord::RecordNotFound) do
+      Core::Registry.new(@reader).set_paused!(connection.id, generation: 0, paused: true)
+    end
+    assert_raises(Core::Registry::Invalid) { @registry.set_paused!(connection.id, generation: 0, paused: "true") }
+    @registry.set_paused!(connection.id, generation: 0, paused: true)
+    assert_raises(ActiveRecord::RecordNotFound) { @resolver.active!(strategy.id) }
+    assert_raises(ActiveRecord::RecordNotFound) { @resolver.use!([selected.id], lock: true) }
+    assert_equal selected.id, @resolver.revision!(strategy.id, selected.id).first.id
+    assert_equal 1, @registry.set_paused!(connection.id, generation: 1, paused: true).generation
+    assert_raises(Core::Registry::Stale) { @registry.set_paused!(connection.id, generation: 0, paused: false) }
+    @registry.set_paused!(connection.id, generation: 1, paused: false)
+    assert_equal selected.id, @resolver.active!(strategy.id).first.id
+    assert_equal %w[create pause resume], Core::AuditEvent.where(resource_id: connection.id).order(:id).pluck(:action)
+    assert_equal %w[resource.paused resource.resumed], Core::AuthzOutboxEvent.where(resource_id: connection.id).order(:id).pluck(:event_type)
+  end
+
   def test_snapshot_keeps_pins_when_the_catalog_changes
     connection, original, model, _, _, _, strategy, selected = graph
     assert_raises(Core::Registry::Stale) do

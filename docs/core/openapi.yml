@@ -300,6 +300,29 @@ paths:
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
+  /resources/{id}/pause-state:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+    post:
+      operationId: setResourcePause
+      description: Requires manage and core.registry.write for bearer access. Blocks new use and the next live authorization of every pinned dependency. Does not recall dispatched requests or replay jobs on resume.
+      security: [{ BrowserSession: [], CSRF: [] }, { AccessToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [generation, paused]
+              additionalProperties: false
+              properties:
+                generation: { type: integer, minimum: 0 }
+                paused: { type: boolean }
+      responses:
+        '200': { $ref: '#/components/responses/Resource' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /resources/{id}/activation:
     parameters:
       - $ref: '#/components/parameters/ResourceId'
@@ -693,6 +716,7 @@ components:
         name: { type: string }
         generation: { type: integer, minimum: 0 }
         active_revision_id: { type: [integer, 'null'], minimum: 1 }
+        paused: { type: boolean, description: Resource-wide execution hold independent of active revision }
         archived_at: { type: [string, 'null'], format: date-time }
         credential_ref:
           type: string

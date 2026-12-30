@@ -110,6 +110,13 @@ class CoreExecutionAcceptance < Minitest::Test
     valid = Core::ExecutionGrant.authorize_pinned!(subject_issuer: @issuer, subject_id: "owner",
       revision_ids: ids, job_id: "job:123")
     assert_equal true, valid.fetch(:authorized)
+    @registry.set_paused!(@profile.id, generation: @profile.reload.generation, paused: true)
+    blocked = Core::ExecutionGrant.authorize_pinned!(subject_issuer: @issuer, subject_id: "owner",
+      revision_ids: ids, job_id: "job:123")
+    assert_equal false, blocked.fetch(:authorized)
+    @registry.set_paused!(@profile.id, generation: @profile.reload.generation, paused: false)
+    assert Core::ExecutionGrant.authorize_pinned!(subject_issuer: @issuer, subject_id: "owner",
+      revision_ids: ids, job_id: "job:123").fetch(:authorized)
     missing = Core::ExecutionGrant.authorize_pinned!(subject_issuer: @issuer, subject_id: "owner",
       revision_ids: ids + [Core::Revision.maximum(:id) + 100], job_id: "job:123")
     assert_equal false, missing.fetch(:authorized)
