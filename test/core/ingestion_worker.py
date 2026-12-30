@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import random
 import socket
 import struct
 import time
@@ -37,6 +38,26 @@ class WorkerTest(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(preview).hexdigest(), result["preview_sha256"])
                 self.assertEqual(worker.image_format(preview), "jpg")
                 self.assertLessEqual(max(Image.open(io.BytesIO(preview)).size), 300)
+
+    def test_large_jpeg_respects_configured_byte_limit(self):
+        # Exercise a real, high-entropy image around 2.7 MiB without committing media.
+        size = 1776
+        rgb = random.Random(42).randbytes(3 * size * size)
+        stream = io.BytesIO()
+        Image.frombytes("RGB", (size, size), rgb).save(stream, "JPEG", quality=90)
+        raw = stream.getvalue()
+        self.assertGreater(len(raw), 2 * 1024 * 1024)
+        for limit in (2 * 1024 * 1024, len(raw) - 1, len(raw), len(raw) + 1, 16 * 1024 * 1024):
+            with self.subTest(limit=limit), patch.object(worker, "MAX_UPLOAD_BYTES", limit):
+                result = worker.decode(raw)
+                if limit < len(raw):
+                    self.assertIsNone(result)
+                else:
+                    self.assertEqual((size, size), (result["width"], result["height"]))
+                    preview = base64.b64decode(result["preview"], validate=True)
+                    with Image.open(io.BytesIO(preview)) as decoded:
+                        decoded.load()
+                        self.assertLessEqual(max(decoded.size), 300)
 
     def test_rejects_truncation_animation_and_dimension_overflow(self):
         animated = image("GIF", save_all=True, append_images=[Image.new("RGB", (31, 23), "black")])

@@ -36,6 +36,19 @@ paths:
       responses:
         '200':
           description: Registry database reachable and registry table present
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [registry, ingestion]
+                properties:
+                  registry: { type: boolean }
+                  ingestion:
+                    type: boolean
+                    description: Direct ingestion gate and workers ready. This does not attest to a file scan.
+                  ingestion_enabled:
+                    type: boolean
+                    description: Explicit direct ingestion setting. Omitted when missing or invalid. Only false indicates intentional disablement.
         '503': { $ref: '#/components/responses/Error' }
   /runtime-context/{resource_id}/{revision_id}:
     get:

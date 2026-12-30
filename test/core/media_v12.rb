@@ -59,11 +59,26 @@ class CoreMediaV12Acceptance < Minitest::Test
     res = @http.get("https://core.invalid/core/v1/readiness")
     assert_equal 200, res.status
     assert_equal true, JSON.parse(res.body).fetch("ingestion")
+    assert_equal true, JSON.parse(res.body).fetch("ingestion_enabled")
 
     ENV["CORE_DIRECT_INGESTION"] = "0"
     res2 = @http.get("https://core.invalid/core/v1/readiness")
     assert_equal 200, res2.status
     assert_equal false, JSON.parse(res2.body).fetch("ingestion")
+    assert_equal false, JSON.parse(res2.body).fetch("ingestion_enabled")
+
+    ENV["CORE_DIRECT_INGESTION"] = "1"
+    Core::IngestionWorkers.define_singleton_method(:configured?) { false }
+    unavailable = JSON.parse(@http.get("https://core.invalid/core/v1/readiness").body)
+    assert_equal true, unavailable.fetch("ingestion_enabled")
+    assert_equal false, unavailable.fetch("ingestion")
+
+    [nil, "invalid"].each do |setting|
+      ENV["CORE_DIRECT_INGESTION"] = setting
+      unknown = JSON.parse(@http.get("https://core.invalid/core/v1/readiness").body)
+      refute unknown.key?("ingestion_enabled")
+      assert_equal false, unknown.fetch("ingestion")
+    end
   end
 
   def test_visible_window_counts_only_authorized_rows

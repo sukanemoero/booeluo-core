@@ -46,7 +46,10 @@ module Core
         SQL
       end
       ingestion_ready = IngestionGate.available? && IngestionWorkers.ready?
-      render json: { registry: database, ingestion: ingestion_ready },
+      # Only an explicit opt-out distinguishes an intentionally disabled pipeline
+      # from a missing setting or an enabled pipeline with unhealthy workers.
+      enabled = { "1" => true, "0" => false }[ENV["CORE_DIRECT_INGESTION"]]
+      render json: { registry: database, ingestion: ingestion_ready, ingestion_enabled: enabled }.compact,
         status: database ? :ok : :service_unavailable
     rescue ActiveRecord::ConnectionNotEstablished, ActiveRecord::StatementInvalid
       problem("database_unavailable", :service_unavailable)
