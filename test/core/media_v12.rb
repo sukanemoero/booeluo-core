@@ -386,7 +386,8 @@ class CoreMediaV12Acceptance < Minitest::Test
     favorites = posts.call("collection=favorites&limit=1")
     assert_equal [p1], favorites.fetch("items").pluck("id")
     assert_nil favorites.fetch("next")
-    first = posts.call("sort=newest&limit=1")
+    # Existing fixtures can have explicit IDs above the current sequence.
+    first = posts.call("sort=newest&limit=1&after=#{p2 + 1}")
     assert_equal [p2], first.fetch("items").pluck("id")
     assert_equal p2.to_s, first.fetch("next")
     assert_equal p1, posts.call("limit=1&after=#{p2}").dig("items", 0, "id")
