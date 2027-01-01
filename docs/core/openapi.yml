@@ -30,6 +30,19 @@ paths:
                   native_execution_media: { type: boolean }
                   personal_analysis_profile: { type: boolean }
                   personal_search_profile: { type: boolean }
+                  ux_features:
+                    type: object
+                    additionalProperties: { type: boolean }
+                    properties:
+                      build_info_v1: { type: boolean }
+                      preferences_v1: { type: boolean }
+                      resource_impact_v1: { type: boolean }
+                      favorites_v1: { type: boolean }
+                      trash_v1: { type: boolean }
+                      pools_v1: { type: boolean }
+                      smart_collections_v1: { type: boolean }
+                      post_filters_v1: { type: boolean }
+                      tag_aliases_v1: { type: boolean }
   /readiness:
     get:
       operationId: getReadiness
@@ -63,6 +76,54 @@ paths:
         '401': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /build-info:
+    get:
+      operationId: getCoreBuildInfo
+      security: [{ AccessToken: [] }, { BrowserSession: [] }]
+      responses:
+        '200':
+          description: Verified build metadata only. Unknown values are null.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [component, version, commit, channel, built_at]
+                properties:
+                  component: { const: core }
+                  version: { type: [string, 'null'] }
+                  commit: { type: [string, 'null'] }
+                  channel: { type: [string, 'null'] }
+                  built_at: { type: [string, 'null'], format: date-time }
+        '401': { $ref: '#/components/responses/Error' }
+  /me/preferences:
+    get:
+      operationId: getPersonalPreferences
+      description: Requires core.library.read. Unavailable avatars are returned as null.
+      security: [{ AccessToken: [] }, { BrowserSession: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Preferences' }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      operationId: updatePersonalPreferences
+      description: Requires core.library.write. Omitted fields are unchanged. Profile defaults use separate endpoints.
+      security: [{ AccessToken: [] }, { BrowserSession: [], CSRF: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [generation, changes]
+              properties:
+                generation: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                changes: { $ref: '#/components/schemas/PreferenceFields', minProperties: 1, additionalProperties: false, properties: { display_name: {}, avatar_post_id: {}, theme: {}, density: {}, rating_display: {} } }
+      responses:
+        '200': { $ref: '#/components/responses/Preferences' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { description: stale_generation }
         '422': { $ref: '#/components/responses/Error' }
   /me/analysis-profile:
     get:
@@ -347,10 +408,276 @@ paths:
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
+  /trash:
+    get:
+      operationId: listRecoverablePosts
+      description: Admin and core.library.read. Recoverable authorized native publications only.
+      security: [{ AccessToken: [] }, { BrowserSession: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/PersonalCursor' }
+        - { $ref: '#/components/parameters/PersonalLimit' }
+      responses:
+        '200':
+          description: No original URLs or deleted image data
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/TrashEntry' } }
+                  next: { type: [string, 'null'] }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /posts/{post_id}/soft-delete:
+    post:
+      operationId: softDeleteNativePost
+      description: Requires native administrator, post authority and core.library.write. Bearer writes require step-up by default.
+      security: [{ AccessToken: [] }, { BrowserSession: [], CSRF: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/LibraryPostId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason, idempotency_key]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 256 }
+                idempotency_key: { type: string, pattern: '^[a-zA-Z0-9._:-]{1,128}$' }
+      responses:
+        '200':
+          description: Verified native transition
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TrashEntry' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /trash/{post_id}/restore:
+    post:
+      operationId: restoreNativePost
+      description: Requires native administrator, post authority and core.library.write. Bearer writes require step-up by default.
+      security: [{ AccessToken: [] }, { BrowserSession: [], CSRF: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/LibraryPostId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [generation]
+              properties:
+                generation: { type: integer, minimum: 1, maximum: 9007199254740991 }
+      responses:
+        '200':
+          description: Verified native transition
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RestoredPost' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /pools:
+    get:
+      operationId: listPersonalPools
+      description: Owner only. Requires core.library.read.
+      security: [{ AccessToken: [] }, { BrowserSession: [] }]
+      parameters:
+        - { name: q, in: query, schema: { type: string, maxLength: 100 } }
+        - { $ref: '#/components/parameters/PersonalCursor' }
+        - { $ref: '#/components/parameters/PersonalLimit' }
+      responses:
+        '200':
+          description: Current authorized representation
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/PersonalPool' } }
+                  next: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createPersonalPool
+      description: Owner only. Requires core.library.write.
+      security: [{ AccessToken: [] }, { BrowserSession: [], CSRF: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - { $ref: '#/components/schemas/PersonalPoolFields' }
+                - type: object
+                  required: [idempotency_key]
+                  properties:
+                    idempotency_key: { type: string, pattern: '^[a-zA-Z0-9._:-]{1,128}$' }
+              unevaluatedProperties: false
+      responses:
+        '201':
+          description: Current authorized representation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PersonalPool' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /pools/{id}:
+    get:
+      operationId: getPersonalPool
+      description: Owner only. Requires core.library.read.
+      security: [{ AccessToken: [] }, { BrowserSession: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/ResourceId' }
+      responses:
+        '200':
+          description: Current authorized representation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PersonalPool' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+    patch:
+      operationId: replacePersonalPool
+      description: Owner only. Requires core.library.write.
+      security: [{ AccessToken: [] }, { BrowserSession: [], CSRF: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/ResourceId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - { $ref: '#/components/schemas/PersonalPoolFields' }
+                - type: object
+                  required: [generation]
+                  properties:
+                    generation: { type: integer, minimum: 1 }
+              unevaluatedProperties: false
+      responses:
+        '200':
+          description: Current authorized representation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PersonalPool' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /smart-collections:
+    get:
+      operationId: listSmartCollections
+      description: Owner only. Requires core.library.read.
+      security: [{ AccessToken: [] }, { BrowserSession: [] }]
+      parameters:
+        - { name: q, in: query, schema: { type: string, maxLength: 100 } }
+        - { $ref: '#/components/parameters/PersonalCursor' }
+        - { $ref: '#/components/parameters/PersonalLimit' }
+      responses:
+        '200':
+          description: Current authorized representation
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/SmartCollection' } }
+                  next: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createSmartCollection
+      description: Owner only. Requires core.library.write.
+      security: [{ AccessToken: [] }, { BrowserSession: [], CSRF: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - { $ref: '#/components/schemas/SmartCollectionFields' }
+                - type: object
+                  required: [idempotency_key]
+                  properties:
+                    idempotency_key: { type: string, pattern: '^[a-zA-Z0-9._:-]{1,128}$' }
+              unevaluatedProperties: false
+      responses:
+        '201':
+          description: Current authorized representation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SmartCollection' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /smart-collections/{id}:
+    get:
+      operationId: getSmartCollection
+      description: Owner only. Requires core.library.read.
+      security: [{ AccessToken: [] }, { BrowserSession: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/ResourceId' }
+      responses:
+        '200':
+          description: Current authorized representation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SmartCollection' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+    patch:
+      operationId: replaceSmartCollection
+      description: Owner only. Requires core.library.write.
+      security: [{ AccessToken: [] }, { BrowserSession: [], CSRF: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/ResourceId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - { $ref: '#/components/schemas/SmartCollectionFields' }
+                - type: object
+                  required: [generation]
+                  properties:
+                    generation: { type: integer, minimum: 1 }
+              unevaluatedProperties: false
+      responses:
+        '200':
+          description: Current authorized representation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SmartCollection' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /posts:
     get:
       operationId: listCorePosts
-      description: Omit after for the first page. Reuse next with identical filters. Favorites are the caller's native score-3 votes. Visibility is checked before counting the next item.
+      description: Omit after for the first page. Reuse next with identical filters. Explicit personal favorites override native score-3 votes without changing scores. Advanced filters use at most six combined terms (80 characters each, 256 normalized). Visibility is checked before counting the next item.
       security: [{ AccessToken: [] }, { BrowserSession: [] }]
       parameters:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 40 } }
@@ -358,9 +685,101 @@ paths:
         - { name: sort, in: query, schema: { type: string, enum: [newest, oldest], default: newest } }
         - { name: collection, in: query, schema: { type: string, enum: [all, favorites], default: all } }
         - { name: tags, in: query, schema: { type: string } }
+        - { name: exclude, in: query, schema: { type: string } }
+        - { name: match, in: query, schema: { enum: [exact, contains] } }
+        - { name: min_width, in: query, schema: { type: integer, minimum: 1, maximum: 100000 } }
+        - { name: min_height, in: query, schema: { type: integer, minimum: 1, maximum: 100000 } }
         - { name: rating, in: query, schema: { type: string, enum: [s, q, e] } }
       responses:
-        '200': { description: "Authorized items with sort, collection and a nullable next cursor" }
+        '200':
+          description: Visible posts; filters_applied is true when advanced filters were requested.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next, sort, collection]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/LibraryPost' } }
+                  next: { type: [string, 'null'] }
+                  sort: { enum: [oldest, newest] }
+                  collection: { enum: [all, favorites] }
+                  filters_applied: { const: true }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '503': { description: Visibility scan budget exhausted }
+  /posts/{post_id}:
+    get:
+      operationId: showLibraryPost
+      security: [{ AccessToken: [] }, { BrowserSession: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/LibraryPostId' }
+      responses:
+        '200':
+          description: A visible post including personal favorite and tag categories
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LibraryPost' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /posts/{post_id}/favorite:
+    post:
+      operationId: setFavorite
+      description: Requires core.library.write. Set rather than toggle; does not modify votes.
+      security: [{ AccessToken: [] }, { BrowserSession: [], CSRF: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/LibraryPostId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [favorite]
+              properties:
+                favorite: { type: boolean }
+      responses:
+        '200':
+          description: Caller's favorite state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [post_id, is_favorite]
+                properties:
+                  post_id: { type: integer, minimum: 1 }
+                  is_favorite: { type: boolean }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /tags:
+    get:
+      operationId: listLibraryTags
+      security: [{ AccessToken: [] }, { BrowserSession: [] }]
+      parameters:
+        - { name: q, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: Canonical tags and approved aliases with visible counts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next]
+                properties:
+                  next: { type: 'null' }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, name, tag_type, post_count, aliases]
+                      properties:
+                        id: { type: integer }
+                        name: { type: string }
+                        tag_type: { type: integer }
+                        post_count: { type: integer }
+                        aliases: { type: array, items: { type: string } }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '503': { description: Visibility scan budget exhausted }
@@ -555,6 +974,66 @@ paths:
         '200': { $ref: '#/components/responses/Snapshot' }
         '401': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+  /resources/{id}/impact:
+    get:
+      operationId: getResourceImpact
+      description: Requires core.registry.read and view. Reverse live revision paths including paused pins. Incomplete previews never authorize archive.
+      security: [{ AccessToken: [] }, { BrowserSession: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/ResourceId' }
+        - { name: action, in: query, required: true, schema: { enum: [archive, pause, resume, activate] } }
+        - { name: revision_id, in: query, description: Required for activate, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200':
+          description: One entry per affected visible resource; hidden paths and truncation set complete=false.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [resource_id, generation, complete, blocked, affected]
+                properties:
+                  resource_id: { type: integer, minimum: 1 }
+                  generation: { type: integer, minimum: 0 }
+                  complete: { type: boolean }
+                  blocked: { type: boolean }
+                  affected:
+                    type: array
+                    maxItems: 500
+                    items:
+                      type: object
+                      required: [resource_id, revision_id, kind, name, depth]
+                      properties:
+                        resource_id: { type: integer, minimum: 1 }
+                        revision_id: { type: integer, minimum: 1 }
+                        kind: { $ref: '#/components/schemas/Kind' }
+                        name: { type: string }
+                        depth: { type: integer, minimum: 1 }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /resources/{id}/archive:
+    post:
+      operationId: archiveResource
+      description: Requires core.registry.write and delete. Rechecks live dependencies in the write transaction without relying on a preview.
+      security: [{ AccessToken: [] }, { BrowserSession: [], CSRF: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/ResourceId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [generation]
+              additionalProperties: false
+              properties:
+                generation: { type: integer, minimum: 0 }
+      responses:
+        '200': { $ref: '#/components/responses/Resource' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error', description: resource_in_use or generation conflict }
+        '422': { $ref: '#/components/responses/Error' }
   /resources/{id}/dependencies:
     parameters:
       - $ref: '#/components/parameters/ResourceId'
@@ -633,6 +1112,19 @@ paths:
         '503': { description: Secure ingestion unavailable }
 components:
   parameters:
+    PersonalCursor:
+      name: cursor
+      in: query
+      schema: { type: string, pattern: '^[A-Za-z0-9_-]{1,512}$' }
+    PersonalLimit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    LibraryPostId:
+      name: post_id
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1, maximum: 2147483647 }
     ResourceId:
       name: id
       in: path
@@ -652,6 +1144,17 @@ components:
       bearerFormat: JWT
       description: Separate audience and allowlisted client; requires core.registry.execute and a short-lived single-use job/revision grant.
   responses:
+    Preferences:
+      description: Current caller preferences, initially at generation 1
+      content:
+        application/json:
+          schema:
+            allOf:
+              - { $ref: '#/components/schemas/PreferenceFields' }
+              - type: object
+                required: [generation, display_name, avatar_post_id, theme, density, rating_display]
+                properties:
+                  generation: { type: integer, minimum: 1 }
     Snapshot:
       description: A bounded graph of immutable revisions authorized in a single database statement
       content:
@@ -687,6 +1190,91 @@ components:
                 properties:
                   code: { type: string }
   schemas:
+    TrashEntry:
+      type: object
+      required: [post_id, generation, restorable, deleted_at, expires_at]
+      properties:
+        post_id: { type: integer, minimum: 1 }
+        generation: { type: integer, minimum: 2 }
+        restorable: { const: true }
+        deleted_at: { type: string, format: date-time }
+        expires_at: { type: [string, 'null'], format: date-time }
+    RestoredPost:
+      type: object
+      required: [post_id, restored, analysis_state]
+      properties:
+        post_id: { type: integer, minimum: 1 }
+        restored: { const: true }
+        analysis_state: { const: unknown }
+    CollectionFilters:
+      type: object
+      additionalProperties: false
+      description: Reuse these filters on GET /posts to resolve current visible results. No saved inference or pagination.
+      properties:
+        tags: { type: string, maxLength: 256 }
+        exclude: { type: string, maxLength: 256 }
+        match: { enum: [exact, contains] }
+        min_width: { type: integer, minimum: 1, maximum: 100000 }
+        min_height: { type: integer, minimum: 1, maximum: 100000 }
+        rating: { enum: [s, q, e] }
+        collection: { enum: [all, favorites] }
+        sort: { enum: [oldest, newest] }
+    PersonalPoolFields:
+      type: object
+      required: [name, post_ids]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        post_ids:
+          type: array
+          maxItems: 500
+          uniqueItems: true
+          items: { type: integer, minimum: 1, maximum: 2147483647 }
+        cover_post_id: { type: [integer, 'null'], minimum: 1 }
+    PersonalPool:
+      allOf:
+        - { $ref: '#/components/schemas/PersonalPoolFields' }
+        - type: object
+          required: [id, generation, cover_post_id, post_count]
+          properties:
+            id: { type: integer, minimum: 1 }
+            generation: { type: integer, minimum: 1 }
+            post_count: { type: integer, minimum: 0, maximum: 500 }
+    SmartCollectionFields:
+      type: object
+      required: [name, filters]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        filters: { $ref: '#/components/schemas/CollectionFilters' }
+    SmartCollection:
+      allOf:
+        - { $ref: '#/components/schemas/SmartCollectionFields' }
+        - type: object
+          required: [id, generation]
+          properties:
+            id: { type: integer, minimum: 1 }
+            generation: { type: integer, minimum: 1 }
+    LibraryPost:
+      type: object
+      required: [id, tags, rating, status, is_favorite, tag_types, tag_digest]
+      properties:
+        id: { type: integer, minimum: 1 }
+        tags: { type: array, items: { type: string } }
+        width: { type: [integer, 'null'] }
+        height: { type: [integer, 'null'] }
+        file_ext: { type: string }
+        rating: { type: string }
+        status: { type: string }
+        tag_digest: { type: string }
+        is_favorite: { type: boolean }
+        tag_types: { type: object, additionalProperties: { type: string } }
+    PreferenceFields:
+      type: object
+      properties:
+        display_name: { type: [string, 'null'], minLength: 1, maxLength: 64 }
+        avatar_post_id: { type: [integer, 'null'], minimum: 1, maximum: 2147483647 }
+        theme: { enum: [system, light, dark] }
+        density: { enum: [normal, compact, technical] }
+        rating_display: { enum: [show, conceal_high, conceal_unrated] }
     PersonalAnalysisProfile:
       type: object
       additionalProperties: false

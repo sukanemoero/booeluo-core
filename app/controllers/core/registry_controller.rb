@@ -19,6 +19,9 @@ module Core
     rescue_from Registry::Stale, ActiveRecord::RecordNotUnique do
       problem("conflict", :conflict)
     end
+    rescue_from Registry::InUse do
+      problem("resource_in_use", :conflict)
+    end
     rescue_from ActiveRecord::Deadlocked, ActiveRecord::SerializationFailure do
       problem("conflict", :conflict)
     end
@@ -33,6 +36,9 @@ module Core
         registry_bearer_writes: true, registry_acl_api: true,
         library_api: true, execution_authz_check: true,
         native_execution_media: ExecutionGrant.configured? && ExecutionGrant.require_peer_san?,
+        ux_features: { build_info_v1: true, preferences_v1: Preference.table_exists?,
+          resource_impact_v1: true, favorites_v1: PostFavorite.table_exists?, post_filters_v1: true, tag_aliases_v1: true,
+          trash_v1: TrashEntry.table_exists?, pools_v1: Collection.table_exists?, smart_collections_v1: Collection.table_exists? },
         personal_analysis_profile: true,
         personal_search_profile: true }
     end
@@ -157,6 +163,18 @@ module Core
         resolver.active!(resource_id, permission: "view")
       end
       render json: Snapshot.payload(graph, endpoint: true)
+    end
+
+    def impact
+      # Rails reserves params[:action] for the routed controller action.
+      query = request.query_parameters
+      raise Registry::Invalid unless (query.keys - %w[action revision_id]).empty?
+      if query.key?("revision_id")
+        revision = query["revision_id"]
+        raise Registry::Invalid unless revision.is_a?(String) && revision.match?(/\A[1-9][0-9]{0,15}\z/)
+        revision_id = revision.to_i
+      end
+      render json: registry.impact(resource_id, action: query["action"], revision_id: revision_id)
     end
 
     def snapshot

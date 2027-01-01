@@ -63,7 +63,7 @@ jobs:
             --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           )
           : > "$RUNNER_TEMP/publish-images"
-          podman build --format oci "${labels[@]}" --target runtime \
+          podman build --format oci "${labels[@]}" --target runtime --build-arg "BOOELUO_BUILD_COMMIT=$GITHUB_SHA" \
             --build-arg "RUBY_IMAGE=$RUBY_IMAGE" --build-arg "NODE_IMAGE=$NODE_IMAGE" \
             -t "ghcr.io/sukanemoero/booeluo-core:$tag" .
           podman build --format oci "${labels[@]}" -f deploy/core/ingestion/worker.build \

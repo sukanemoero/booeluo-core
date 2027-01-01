@@ -102,12 +102,14 @@ module Core
         root = Revision.find(redemption.revision_id)
         raise Conflict unless root.kind == "profile" && redemption.revision_ids.is_a?(Array) && redemption.revision_ids.any?
         candidate = NativeExecutionSource.new(identity.merge(job_id: job_id,
+          trash_generation: binding_generation!(source, redemption),
           revision_ids: redemption.revision_ids.sort, source: source))
         raise ActiveRecord::RecordNotFound unless live?(candidate)
         candidate.save!
         slot_record = nil
         if secondary
           slot_record = NativeExecutionSourceSlot.new(identity.merge(job_id: job_id, slot: "secondary",
+            trash_generation: binding_generation!(secondary, redemption),
             revision_ids: redemption.revision_ids.sort, source: secondary))
           raise ActiveRecord::RecordNotFound unless live?(slot_record)
           slot_record.save!
@@ -118,12 +120,28 @@ module Core
       raise Conflict
     end
 
+    # A grant issued before restoration must not create a new binding either.
+    # JWT iat only has second precision; fail closed for that entire second.
+    def self.binding_generation!(source, redemption)
+      entry = TrashEntry.latest(source.fetch("post_id"))
+      return 0 unless entry
+
+      raise ActiveRecord::RecordNotFound unless entry.restored_at && redemption.grant_issued_at &&
+        redemption.grant_issued_at > entry.restored_at.to_i
+      entry.generation
+    end
+    private_class_method :binding_generation!
+
     def self.live?(binding)
       identity = Identity.linked.find_by(issuer: binding.subject_issuer, subject: binding.subject_id)
       return false unless identity&.user_id == binding.actor_id
       check = ExecutionGrant.authorize_pinned!(subject_issuer: binding.subject_issuer,
         subject_id: binding.subject_id, revision_ids: binding.revision_ids, job_id: binding.job_id)
-      check.fetch(:authorized) && describe!(User.find(binding.actor_id), binding.source.fetch("post_id")) == binding.source
+      post_id = binding.source.fetch("post_id")
+      return false unless check.fetch(:authorized) && describe!(User.find(binding.actor_id), post_id) == binding.source
+
+      entry = TrashEntry.latest(post_id)
+      entry ? entry.restored_at.present? && entry.generation == binding.trash_generation : binding.trash_generation.zero?
     rescue ActiveRecord::RecordNotFound, Conflict
       false
     end
@@ -154,14 +172,17 @@ module Core
       workload = peer!(peer_cert)
       raise ActiveRecord::RecordNotFound unless job_id.is_a?(String) && JOB.match?(job_id) &&
         %w[primary secondary].include?(slot)
-      binding = if slot == "secondary"
-        NativeExecutionSourceSlot.find_by!(job_id: job_id, slot: "secondary")
-      else
-        NativeExecutionSource.find(job_id)
-      end
+      primary = NativeExecutionSource.find(job_id)
+      secondary = NativeExecutionSourceSlot.find_by(job_id: job_id, slot: "secondary")
+      binding = slot == "secondary" ? secondary : primary
+      raise ActiveRecord::RecordNotFound unless binding
+
       NativeExecutionSource.transaction do
-        Post.lock.find(binding.source.fetch("post_id"))
-        raise ActiveRecord::RecordNotFound unless binding.workload_identity == workload && live?(binding)
+        # A compare job is a single authorization. Deletion of either input
+        # revokes access to both originals. Use the same lock order as bind!.
+        inputs = [primary, secondary].compact
+        inputs.map { |input| input.source.fetch("post_id") }.sort.each { |id| Post.lock.find(id) }
+        raise ActiveRecord::RecordNotFound unless inputs.all? { |input| input.workload_identity == workload && live?(input) }
         source = binding.source
         op = Ingestion.find_by!(id: source.fetch("ingestion_id"), post_id: source.fetch("post_id"), user_id: binding.actor_id)
         bytes = op.original

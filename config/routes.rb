@@ -10,6 +10,9 @@ Rails.application.routes.draw do
   get "core/v1/execution-media/:job_id/original" => "core/execution#original_media"
   get "core/v1/authz-events" => "core/execution#authz_events"
   get "core/v1/me" => "core/media#me"
+  get "core/v1/build-info" => "core/preferences#build_info"
+  get "core/v1/me/preferences" => "core/preferences#show"
+  post "core/v1/me/preferences" => "core/preferences#update"
   get "core/v1/ingestions" => "core/media#ingestions"
   get "core/v1/ingestions/:id" => "core/media#show_ingestion"
   post "core/v1/ingestions" => "core/media#create_ingestion"
@@ -24,7 +27,19 @@ Rails.application.routes.draw do
     constraints: { post_id: /[1-9][0-9]{0,18}/ }
   post "core/v1/posts/:post_id/tags/additive" => "core/media#add_tags",
     constraints: { post_id: /[1-9][0-9]{0,18}/ }
+  post "core/v1/posts/:post_id/favorite" => "core/media#favorite", constraints: { post_id: /[1-9][0-9]{0,9}/ }
+  get "core/v1/trash" => "core/trash#index"
+  post "core/v1/posts/:post_id/soft-delete" => "core/trash#soft_delete", constraints: { post_id: /[1-9][0-9]{0,18}/ }
+  post "core/v1/trash/:post_id/restore" => "core/trash#restore", constraints: { post_id: /[1-9][0-9]{0,18}/ }
   get "core/v1/tags" => "core/media#tags"
+  { "pools" => "manual", "smart-collections" => "smart" }.each do |path, kind|
+    scope "core/v1/#{path}", controller: "core/collections", defaults: { format: :json, collection_kind: kind } do
+      get "", action: :index
+      post "", action: :create
+      get ":id", action: :show, constraints: { id: /[1-9][0-9]{0,15}/ }
+      patch ":id", action: :update, constraints: { id: /[1-9][0-9]{0,15}/ }
+    end
+  end
   scope "core/v1/admin", controller: "core/admin", defaults: { format: :json } do
     get "accounts", action: :accounts
     post "accounts/:user_id/suspend", action: :suspend_account, constraints: { user_id: /[1-9][0-9]{0,10}/ }
@@ -49,6 +64,7 @@ Rails.application.routes.draw do
     patch "resources/:id", action: :update, constraints: { id: /[1-9][0-9]{0,18}/ }
     get "resources/:id/resolution", action: :resolve, constraints: { id: /[1-9][0-9]{0,18}/ }
     get "resources/:id/snapshot", action: :snapshot, constraints: { id: /[1-9][0-9]{0,18}/ }
+    get "resources/:id/impact", action: :impact, constraints: { id: /[1-9][0-9]{0,15}/ }
     get "resources/:id/dependencies", action: :dependencies, constraints: { id: /[1-9][0-9]{0,18}/ }
     get "resources/:id/revisions", action: :history, constraints: { id: /[1-9][0-9]{0,18}/ }
     get "resources/:id/revisions/:revision_id", action: :revision,

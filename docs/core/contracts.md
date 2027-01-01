@@ -3,6 +3,51 @@
 The [OpenAPI specification](openapi.yml) defines the versioned HTTP API.
 The native management UI uses the same account and resource policies.
 
+## Personal library and resource impact (v1)
+
+Read `ux_features` on capabilities before using an extension. A missing or false
+flag disables that extension. Flags do not confer permission. Build metadata
+is nullable. Published Core images include the exact checkout commit in
+a read-only build stamp. The authenticated endpoint accepts only a complete
+40- or 64-digit lowercase hexadecimal ID. A missing stamp leaves it unknown.
+
+* Preferences, favorites and collections require an active member and the
+  library read/write scope (or a session with CSRF on writes). Preference
+  generation starts at 1. A stale update requires a fresh read. Display names
+  do not change login names. Avatar IDs resolve only to visible, verified,
+  safe, active native publications; there is no private avatar upload here.
+* Native score-3 votes remain the default until the user sets an explicit
+  favorite override. Existing votes and totals are retained. Old clients
+  reading only votes cannot see overrides. Plain post searches keep `after`
+  and substring matching. Advanced queries and smart rules share one
+  allowlist. Run saved rules against `/posts` with current authorization.
+  Private pools are distinct from legacy editable pools. Hidden members are
+  omitted and prevent replacement until they can be verified again.
+* Resource impact follows live reverse pins, including paused resources and
+  old model revisions still selected by a profile. Hidden paths and truncated
+  previews are incomplete. Re-read on conflict. Archive checks all live paths
+  under lock, even without a preview. Pause blocks new work; it cannot recall
+  an external request already sent. Activation does not repin consumers.
+* Trash requires native administrator and post authority; bearer writes also
+  require AAL2 by default. Only intact verified native publications qualify.
+  A delete key identifies one request. Restore the current generation only;
+  null expiry means no scheduled expiry. Restore preserves moderation and
+  votes, not prior execution authorizations. Request a new grant after the
+  second of restoration. No background analysis or physical purge is started.
+
+### Migration and recovery
+
+Back up first. Quiesce writers and execution readers, run `rails core:migrate`
+(20261231000100 through 20261231000400), then start matching processes and
+check capabilities. New tables start empty; no historical favorite copy is
+needed. Existing execution pins start at trash generation zero. Verify old
+votes and schema parity with `make test` on disposable databases. If rollout
+fails, disable clients and keep the additive schema. After a trash transition,
+older execution services cannot enforce the revocation epoch: keep them off,
+roll forward with the guard intact, or restore a consistent pre-change backup
+in isolation and reconcile subsequent writes and grants before reopening.
+Never discard trash history to roll back.
+
 ## Integrated Application Plane Additions
 
 - `GET /core/v1/capabilities` advertises `registry_bearer_writes`, `registry_acl_api`, `library_api`, and `execution_authz_check`.

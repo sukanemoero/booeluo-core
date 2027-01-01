@@ -2,6 +2,9 @@ module Core
   class Registry
     class Invalid < StandardError; end
     class Stale < StandardError; end
+    class InUse < StandardError; end
+
+    IMPACT_PERMISSIONS = { "activate" => "edit", "archive" => "delete", "pause" => "manage", "resume" => "manage" }.freeze
 
     TLS_REF_KEYS = %w[tls_policy_ref tls_ca_ref tls_client_cert_ref tls_client_key_ref].freeze
 
@@ -70,9 +73,7 @@ module Core
         invalid! unless positive_id?(revision_id)
 
         revision = Revision.find_by!(resource_id: resource.id, id: revision_id)
-        permission = permitted("edit").where(id: resource.id)
-        graph = @snapshot.use!([revision.id], lock: true, requiring: permission)
-        validate_graph_policy!(graph)
+        check_activation!(resource.id, revision.id, lock: true)
         if resource.active_revision_id == revision.id
           next [resource, false]
         end
@@ -82,8 +83,28 @@ module Core
       end
     end
 
-    # Run only by an operator after fresh Security verification until an online
-    # step-up adapter is agreed. There is no web route for ACL or archive writes.
+    def impact(id, action:, revision_id: nil)
+      permission = IMPACT_PERMISSIONS.fetch(action) { invalid! }
+      invalid! unless positive_id?(id) && id <= RegistryImpact::MAX_SAFE_INTEGER
+      invalid! if action == "activate" && revision_id.nil?
+      viewable = permitted("view")
+      target = viewable.where(id: id)
+      unless revision_id.nil?
+        invalid! unless positive_id?(revision_id) && revision_id <= RegistryImpact::MAX_SAFE_INTEGER
+        target = target.where(id: Revision.where(id: revision_id).select(:resource_id))
+      end
+
+      result = RegistryImpact.new(target).preview!(viewable: viewable, writable: permitted(permission), action: action)
+      if action == "activate" && !result[:blocked]
+        begin
+          check_activation!(id, revision_id, lock: false)
+        rescue ActiveRecord::RecordNotFound, Invalid
+          result[:blocked] = true
+        end
+      end
+      result
+    end
+
     def set_paused!(id, generation:, paused:)
       invalid! unless [true, false].include?(paused)
       change!(id, "manage", generation) do |resource|
@@ -99,6 +120,11 @@ module Core
 
     def archive!(id, generation:)
       change!(id, "delete", generation) do |resource|
+        # Snapshot.use!(lock: true) takes FOR SHARE on every pinned resource
+        # and rechecks after waiting. Query afresh after change!'s FOR UPDATE
+        # so either we see the new activation or it sees our archive.
+        raise InUse if RegistryImpact.new(Resource.where(id: resource.id)).in_use?
+
         resource.update!(archived_at: Time.current, generation: resource.generation + 1)
         AuthzOutboxEvent.emit!("resource.archived", resource_id: resource.id, generation: resource.generation)
         audit!(resource, "archive")
@@ -226,36 +252,18 @@ module Core
         end
       end
 
-      dependencies = []
-      if resource.active_revision_id
-        rev = Revision.find_by(id: resource.active_revision_id)
-        dep_rev_ids = []
-        dep_rev_ids << rev.dependency_id if rev&.dependency_id
-        if rev&.kind == "profile"
-          dep_rev_ids.concat(ProfileBinding.where(profile_revision_id: rev.id).pluck(:model_revision_id))
-        end
-        dep_rev_ids.uniq.each do |dep_rev_id|
-          dep_rev = Revision.find_by(id: dep_rev_id)
-          next unless dep_rev
+      # A placeholder per hidden pin would still disclose its kind and count.
+      pins = resource.active_revision&.dependencies || []
+      visible = Resource.permitted(@actor, "view", include_archived: true, authenticated: @authenticated)
+        .where(id: pins.map(&:resource_id)).index_by(&:id)
+      usable = Resource.permitted(subject_user, "use").where(id: visible.keys).ids.to_set
+      dependencies = pins.filter_map do |pin|
+        dependency = visible[pin.resource_id]
+        next unless dependency
 
-          dep_res = Resource.find_by(id: dep_rev.resource_id)
-          next unless dep_res
-
-          can_see = Resource.permitted(@actor, "view", include_archived: true, authenticated: @authenticated).exists?(id: dep_res.id)
-          target_can_use = active && Resource.permitted(subject_user, "use").exists?(id: dep_res.id)
-          if can_see
-            dependencies << {
-              resource_id: dep_res.id, revision_id: dep_rev.id, kind: dep_res.kind,
-              name: dep_res.name, archived: dep_res.archived_at.present?,
-              target_can_use: target_can_use, visible: true
-            }
-          else
-            dependencies << {
-              resource_id: nil, revision_id: nil, kind: dep_res.kind,
-              name: nil, archived: false, target_can_use: target_can_use, visible: false
-            }
-          end
-        end
+        { resource_id: dependency.id, revision_id: pin.id, kind: dependency.kind,
+          name: dependency.name, archived: dependency.archived_at.present?,
+          target_can_use: active && usable.include?(dependency.id), visible: true }
       end
 
       result = {
@@ -268,7 +276,8 @@ module Core
         is_owner: is_owner,
         effective_permissions: effective,
         provenance: provenance,
-        dependencies: dependencies
+        dependencies: dependencies,
+        dependencies_complete: dependencies.length == pins.length
       }
       if resource.kind == "connection"
         owned = ResourceCredential.find_by(resource_id: resource.id)
@@ -431,14 +440,23 @@ module Core
       end
     end
 
+    def check_activation!(id, revision_id, lock:)
+      graph = @snapshot.use!([revision_id], lock: lock, requiring: permitted("edit").where(id: id))
+      validate_graph_policy!(graph)
+    end
+
     def validate_graph_policy!(graph)
       by_id = graph.index_by(&:id)
+      connection_ids = graph.filter_map do |node|
+        node.resource_id if node.kind == "connection" && node.settings["protocol"] != "http-json"
+      end
+      credentials = ResourceCredential.where(resource_id: connection_ids).index_by(&:resource_id)
       graph.each do |node|
         validated = RegistryConfig.validate!(node.kind, node.settings)
         case node.kind
         when "connection"
           if validated["protocol"] != "http-json"
-            owned = ResourceCredential.find_by(resource_id: node.resource_id)
+            owned = credentials[node.resource_id]
             if owned
               invalid! if validated["credential_ref"] != owned.credential_ref
               validate_owned_tls_refs!(validated, owned.credential_ref)

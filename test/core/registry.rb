@@ -10,9 +10,10 @@ class CoreRegistryAcceptance < Minitest::Test
 
     @db = ActiveRecord::Base.connection
     @db.begin_transaction(joinable: false)
-    suffix = name == "test_cross_transaction_profile_bindings_cannot_attach" ? "-seal" : ""
-    @owner = seed_user("registry-owner#{suffix}")
-    @reader = seed_user("registry-reader#{suffix}")
+    # Cross-transaction tests commit their fixtures to the disposable DB.
+    suffix = SecureRandom.hex(4)
+    @owner = seed_user("registry-owner-#{suffix}")
+    @reader = seed_user("registry-reader-#{suffix}")
     @registry = Core::Registry.new(@owner)
     @resolver = Core::Snapshot.new(@owner)
   end
@@ -63,12 +64,153 @@ class CoreRegistryAcceptance < Minitest::Test
     refute_includes snapshot.to_json, "provider.invalid"
     assert_raises(FrozenError) { snapshot.fetch(:revisions).last.fetch(:settings)["protocol"] = "changed" }
 
+    assert_raises(Core::Registry::InUse) { @registry.archive!(connection.id, generation: 2) }
+    assert_equal original.id, @resolver.active!(strategy.id).last.id
+    @registry.archive!(strategy.id, generation: 1)
+    @registry.archive!(model.id, generation: 2)
     @registry.archive!(connection.id, generation: 2)
     assert_raises(ActiveRecord::RecordNotFound) { @resolver.active!(strategy.id) }
     complete_history = @resolver.revision!(strategy.id, selected.id)
     assert_equal original.id, complete_history.last.id
     assert_equal %w[create revise activate archive],
       Core::AuditEvent.where(resource_id: connection.id).order(:generation).pluck(:action)
+  end
+
+  def test_live_impact_deduplicates_optional_roles_and_keeps_paused_bindings
+    connection, pin = @registry.create!(name: "Provider", kind: "connection", settings: connection_settings)
+    @registry.activate!(connection.id, generation: 0, revision_id: pin.id)
+    vision, rating = %w[Vision Rating].map do |name|
+      resource, revision = @registry.create!(kind: "model", name: name, dependency_id: pin.id,
+        settings: { "model_code" => name.downcase })
+      @registry.activate!(resource.id, generation: 0, revision_id: revision.id)
+    end
+    profile, revision = @registry.create!(kind: "profile", name: "Analysis", settings: {},
+      bindings: [
+        { "role" => "primary", "priority" => 0, "model_revision_id" => vision.active_revision_id },
+        { "role" => "vision", "priority" => 0, "model_revision_id" => vision.active_revision_id },
+        { "role" => "content_rating", "priority" => 0, "model_revision_id" => rating.active_revision_id,
+          "required" => false }
+      ])
+    profile = @registry.activate!(profile.id, generation: 0, revision_id: revision.id)
+    expected = [vision, rating, profile].map do |r|
+      { resource_id: r.id, revision_id: r.active_revision_id, kind: r.kind, name: r.name, depth: r == profile ? 2 : 1 }
+    end
+    assert_equal({ resource_id: connection.id, generation: 1, complete: true, blocked: false, affected: expected },
+      @registry.impact(connection.id, action: "pause"))
+    assert_equal expected, @registry.impact(connection.id, action: "archive").fetch(:affected)
+    [vision, rating].each do |model|
+      assert_equal [expected.last.merge(depth: 1)], @registry.impact(model.id, action: "pause").fetch(:affected)
+    end
+    [connection, vision].each { |r| grant(r, "view") }
+    reader = Core::Registry.new(@reader)
+    partial = reader.impact(connection.id, action: "archive")
+    refute partial.fetch(:complete)
+    assert_equal [expected.first], partial.fetch(:affected)
+    assert_raises(ActiveRecord::RecordNotFound) { reader.archive!(connection.id, generation: 2) }
+    grant(profile, "view")
+    permissions = reader.effective_permissions_for(profile.id)
+    refute permissions.fetch(:dependencies_complete)
+    assert_equal [vision.id], permissions.fetch(:dependencies).pluck(:resource_id)
+    @registry.set_paused!(rating.id, generation: 1, paused: true)
+    assert_raises(ActiveRecord::RecordNotFound) { @resolver.active!(profile.id) }
+    assert @registry.impact(profile.id, action: "activate", revision_id: revision.id).fetch(:blocked)
+    assert_equal vision.active_revision_id, @resolver.active!(vision.id).first.id
+    refute @registry.impact(rating.id, action: "resume").fetch(:blocked)
+    @registry.set_paused!(profile.id, generation: 2, paused: true)
+    assert_raises(Core::Registry::InUse) { @registry.archive!(rating.id, generation: 2) }
+    assert_raises(Core::Registry::InUse) { @registry.archive!(connection.id, generation: 2) }
+    refute @registry.impact(profile.id, action: "archive").fetch(:blocked)
+    @registry.archive!(profile.id, generation: 3)
+    assert_empty @registry.impact(rating.id, action: "archive").fetch(:affected)
+    @registry.archive!(rating.id, generation: 2)
+    assert_equal [expected.first], @registry.impact(connection.id, action: "archive").fetch(:affected)
+  end
+
+  def test_preview_limit_does_not_limit_archive_protection
+    connection, pin = @registry.create!(name: "Provider", kind: "connection", settings: connection_settings)
+    count = Core::RegistryImpact::MAX_AFFECTED + 1
+    ids = Core::Resource.insert_all!(Array.new(count) { |i| { owner_id: @owner.id, name: "M#{i}", kind: "model" } },
+      returning: [:id]).rows.flatten
+    Core::Revision.insert_all!(ids.map do |id|
+      { resource_id: id, kind: "model", settings: { "model_code" => "demo" }, created_by: @owner.id, dependency_id: pin.id }
+    end)
+    Core::Resource.where(id: ids).update_all(<<~SQL)
+      active_revision_id = (SELECT id FROM core_revisions WHERE resource_id = core_resources.id), generation = 1
+    SQL
+    preview = @registry.impact(connection.id, action: "archive")
+    refute preview.fetch(:complete)
+    assert preview.fetch(:blocked)
+    assert_equal ids.sort.take(count - 1), preview.fetch(:affected).pluck(:resource_id)
+    assert_raises(Core::Registry::InUse) { @registry.archive!(connection.id, generation: 0) }
+  end
+
+  def test_old_model_pin_only_lives_while_selected_by_a_live_strategy
+    connection, old, model, original, profile, pinned, strategy, selected = graph
+    other, replacement = @registry.create!(kind: "connection", name: "Other", settings: connection_settings)
+    _, new_model = @registry.revise!(model.id, generation: 0, dependency_id: replacement.id,
+      settings: { "model_code" => "other" })
+    @registry.activate!(model.id, generation: 1, revision_id: new_model.id)
+    _, new_profile = @registry.revise!(profile.id, generation: 0, settings: {},
+      bindings: [{ "role" => "primary", "priority" => 0, "model_revision_id" => new_model.id }])
+    @registry.activate!(profile.id, generation: 1, revision_id: new_profile.id)
+    @registry.create!(kind: "model", name: "Draft", dependency_id: old.id, settings: { "model_code" => "draft" })
+    before = @registry.impact(connection.id, action: "archive")
+    assert_equal [original.id, pinned.id, selected.id], before.fetch(:affected).pluck(:revision_id)
+    assert_equal [1, 2, 3], before.fetch(:affected).pluck(:depth)
+    assert before.fetch(:blocked)
+    assert_equal [new_model.id, new_profile.id], @registry.impact(other.id, action: "archive").fetch(:affected).pluck(:revision_id)
+    assert_raises(Core::Registry::InUse) { @registry.archive!(connection.id, generation: 0) }
+    @registry.archive!(strategy.id, generation: 1)
+    assert_empty @registry.impact(connection.id, action: "archive").fetch(:affected)
+    @registry.archive!(connection.id, generation: 0)
+    assert_equal replacement.id, @resolver.active!(profile.id).last.id
+    assert_equal old.id, @resolver.revision!(strategy.id, selected.id).last.id
+  end
+
+  def test_impact_redacts_hidden_paths_and_still_guards_the_write
+    connection, _, model, _, profile, _, strategy, _ = graph
+    reader = Core::Registry.new(@reader)
+    grant(connection, "use")
+    assert_raises(ActiveRecord::RecordNotFound) { reader.impact(connection.id, action: "archive") }
+    [connection, profile, strategy].each { |r| grant(r, "view") }
+    grant(connection, "delete")
+    generation = connection.reload.generation
+    assert_equal({ resource_id: connection.id, generation: generation, complete: false, blocked: true, affected: [] },
+      reader.impact(connection.id, action: "archive"))
+    assert_raises(Core::Registry::InUse) { reader.archive!(connection.id, generation: generation) }
+    assert_nil connection.reload.archived_at
+    assert_equal generation, connection.generation
+    refute Core::AuthzOutboxEvent.exists?(resource_id: connection.id, event_type: "resource.archived")
+    refute Core::AuditEvent.exists?(resource_id: connection.id, action: "archive")
+    grant(model, "view")
+    assert reader.impact(connection.id, action: "archive").fetch(:complete)
+    Core::Account.find(@reader.id).update!(state: "suspended")
+    assert_raises(ActiveRecord::RecordNotFound) { reader.impact(connection.id, action: "archive") }
+  end
+
+  def test_archive_serializes_with_another_actors_activation
+    fixtures = 2.times.map do |i|
+      connection, pin = @registry.create!(name: "Source #{i}", kind: "connection", settings: connection_settings)
+      grant(connection, "use")
+      model, candidate = Core::Registry.new(@reader).create!(kind: "model", name: "Model #{i}",
+        dependency_id: pin.id, settings: { "model_code" => "synthetic" })
+      refute @registry.impact(connection.id, action: "archive").fetch(:blocked)
+      [connection, model, candidate]
+    end
+    @db.commit_transaction
+    fixtures.each_with_index do |(connection, model, candidate), index|
+      activate = -> { Core::Registry.new(@reader).activate!(model.id, generation: 0, revision_id: candidate.id) }
+      archive = -> { @registry.archive!(connection.id, generation: 1) }
+      if index.zero?
+        assert_equal Core::Registry::InUse, competing_write(activate, archive)
+        assert_nil connection.reload.archived_at
+        assert_equal candidate.id, model.reload.active_revision_id
+      else
+        assert_equal ActiveRecord::RecordNotFound, competing_write(archive, activate)
+        assert connection.reload.archived_at
+        assert_nil model.reload.active_revision_id
+      end
+    end
   end
 
   def test_typed_config_and_database_sealing
@@ -349,7 +491,7 @@ class CoreRegistryAcceptance < Minitest::Test
     assert_equal 404, request.call("reader", cert).status
     grant(connection, "use")
     assert_equal 200, request.call("reader", cert).status
-    @registry.archive!(connection.id, generation: connection.reload.generation)
+    archive_legacy_dependency(connection)
     assert_equal 404, request.call("owner", cert).status
     assert_equal before, Core::ExecutionRedemption.count
   ensure
@@ -385,7 +527,7 @@ class CoreRegistryAcceptance < Minitest::Test
     assert_equal({ generation: 1, state: "stale", profile: nil }, owner.read)
     assert_raises(Core::Registry::Stale) { owner.update!(**args.merge(generation: 1)) }
     assert_equal newer.id, owner.update!(**args.merge(generation: 1, revision_id: newer.id)).dig(:profile, :revision_id)
-    @registry.archive!(connection.id, generation: connection.reload.generation)
+    archive_legacy_dependency(connection)
     assert_equal({ generation: 2, state: "unavailable", profile: nil }, owner.read)
     assert_equal({ generation: 1, state: "unavailable", profile: nil }, reader.read)
     assert_equal({ generation: 2, state: "unset", profile: nil }, reader.update!(generation: 1, resource_id: nil, revision_id: nil))
@@ -430,6 +572,69 @@ class CoreRegistryAcceptance < Minitest::Test
     Core::Oidc.define_singleton_method(:new, oidc_constructor) if oidc_constructor
   end
 
+  def test_http_impact_scope_revision_and_archive_guard
+    connection, initial, model, _, profile, _, strategy, _ = graph
+    Core::Identity.create!(user_id: @owner.id, issuer: "https://issuer.invalid", subject: "registry-owner")
+    oidc_constructor = Core::Oidc.method(:new)
+    access_token = Core::Oidc.instance_method(:access_token)
+    Core::Oidc.define_singleton_method(:new) { allocate }
+    Core::Oidc.define_method(:access_token) do |token, scope:|
+      raise Core::Oidc::Error unless token == scope
+
+      { "iss" => "https://issuer.invalid", "sub" => "registry-owner", "iat" => Time.now.to_i }
+    end
+    path = "/resources/#{connection.id}"
+    preview = "#{path}/impact"
+    assert_equal 401, api_get("#{preview}?action=archive", token: "core.registry.use").status
+    ["", "?action=delete", "?action=activate", "?action=pause&revision_id=0", "?action=activate&revision_id=#{2**53}",
+      "?action=archive&other=1"].each do |query|
+      assert_equal 422, api_get(preview + query).status, query
+    end
+    assert_equal 404, api_get("#{preview}?action=activate&revision_id=#{strategy.reload.active_revision_id}").status
+    res = api_get("#{preview}?action=archive")
+    assert_equal 200, res.status, res.body
+    assert_equal "no-store", res["Cache-Control"]
+    impact = JSON.parse(res.body)
+    assert_equal %w[affected blocked complete generation resource_id], impact.keys.sort
+    assert impact.fetch("blocked")
+    assert impact.fetch("complete")
+    assert_equal [model.id, profile.id, strategy.id], impact.fetch("affected").pluck("resource_id")
+    assert_equal %w[depth kind name resource_id revision_id], impact.fetch("affected").first.keys.sort
+    archive = lambda do |generation, token|
+      Rack::MockRequest.new(Rails.application).post("https://core.invalid/core/v1#{path}/archive",
+        "HTTP_AUTHORIZATION" => "Bearer #{token}", "REMOTE_ADDR" => "192.0.2.10",
+        "CONTENT_TYPE" => "application/json", input: JSON.generate(generation: generation))
+    end
+    assert_equal 401, archive.call(0, "core.registry.read").status
+    rejected = archive.call(0, "core.registry.write")
+    assert_equal 409, rejected.status
+    assert_equal({ "error" => { "code" => "resource_in_use" } }, JSON.parse(rejected.body))
+
+    @registry.activate!(connection.id, generation: 0, revision_id: initial.id)
+    _, draft = @registry.revise!(connection.id, generation: 1, settings: connection_settings.merge(
+      "credential_ref" => initial.settings.fetch("credential_ref"), "enabled" => false, "budget_usd_daily" => 3))
+    assert_equal initial.id, JSON.parse(api_get(path).body).fetch("active_revision_id")
+    history = JSON.parse(api_get("#{path}/revisions").body).fetch("items")
+    assert_equal [[initial.id, true], [draft.id, false]], history.map { |row| row.values_at("id", "is_active") }
+    activation = JSON.parse(api_get("#{preview}?action=activate&revision_id=#{draft.id}").body)
+    refute activation.fetch("blocked")
+    assert_equal impact.fetch("affected"), activation.fetch("affected")
+    @registry.activate!(connection.id, generation: 2, revision_id: draft.id)
+    settings = JSON.parse(api_get("#{path}/dependencies").body).fetch("revisions").first.fetch("settings")
+    assert_equal [false, true, 3], settings.values_at("enabled", "credential_configured", "budget_usd_daily")
+    refute settings.key?("credential_ref")
+    assert_equal initial.id, @resolver.active!(strategy.id).last.id
+    assert_equal 409, archive.call(3, "core.registry.write").status
+    @registry.archive!(strategy.id, generation: 1)
+    assert_equal 409, archive.call(0, "core.registry.write").status
+    archived = archive.call(3, "core.registry.write")
+    assert_equal 200, archived.status
+    assert JSON.parse(archived.body).fetch("archived_at")
+  ensure
+    Core::Oidc.define_method(:access_token, access_token) if access_token
+    Core::Oidc.define_singleton_method(:new, oidc_constructor) if oidc_constructor
+  end
+
   def test_http_filters_history_and_scoped_redaction
     connection, original, _, _, _, _, strategy, selected = graph
     Core::Identity.create!(user_id: @owner.id, issuer: "https://issuer.invalid", subject: "registry-owner")
@@ -465,7 +670,7 @@ class CoreRegistryAcceptance < Minitest::Test
     assert_equal 401, api_get("/resources/#{strategy.id}/dependencies", token: "core.registry.use").status
     assert_equal 4, JSON.parse(api_get("/resources/#{strategy.id}/dependencies").body).fetch("revisions").length
 
-    @registry.archive!(connection.id, generation: 0)
+    archive_legacy_dependency(connection)
     assert_equal 404, api_get(path, token: "core.registry.use").status
     archived = api_get("/resources?state=archived")
     assert_equal [connection.id], JSON.parse(archived.body).fetch("items").pluck("id")
@@ -588,6 +793,40 @@ class CoreRegistryAcceptance < Minitest::Test
   end
 
   private
+
+  # Pre-guard installations may already contain an archived dependency.
+  def archive_legacy_dependency(resource)
+    resource.update!(generation: resource.reload.generation + 1, archived_at: Time.current)
+  end
+
+  def competing_write(first, contender)
+    ready = Queue.new
+    writer = nil
+    @db.transaction do
+      first.call
+      writer = Thread.new do
+        Core::Resource.with_connection do |connection|
+          ready << connection.select_value("SELECT pg_backend_pid()")
+          contender.call
+        end
+      rescue Core::Registry::InUse, ActiveRecord::RecordNotFound => error
+        error.class
+      end
+      pid = ready.pop(timeout: 5)
+      assert pid, "competing transaction did not start"
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+      Core::Resource.uncached do
+        until @db.select_value("SELECT pg_backend_pid() = ANY(pg_blocking_pids(#{pid}))")
+          flunk "competing transaction did not wait for the resource" if !writer.alive? ||
+            Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+          Thread.pass
+        end
+      end
+    end
+    writer.value
+  ensure
+    writer&.join
+  end
 
   def graph
     connection, initial = @registry.create!(name: "Provider", kind: "connection", settings: connection_settings)
