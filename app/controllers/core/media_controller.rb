@@ -16,6 +16,9 @@ module Core
     rescue_from ActiveRecord::RecordNotFound do
       render json: { error: { code: "not_found" } }, status: :not_found
     end
+    rescue_from ActiveRecord::Deadlocked, ActiveRecord::SerializationFailure do
+      render json: { error: { code: "conflict" } }, status: :conflict
+    end
 
     def me
       authenticate!(scope: "core.library.read")
@@ -80,7 +83,10 @@ module Core
       authenticate!(scope: "core.library.read")
       return if performed?
 
-      post = Post.find(path_id(params[:post_id]))
+      post_id = path_id(params[:post_id])
+      raise ActiveRecord::RecordNotFound if post_id >= 2**31
+
+      post = Post.find(post_id)
       raise ActiveRecord::RecordNotFound unless readable_post?(post)
 
       render json: posts_json([post]).first
@@ -101,6 +107,8 @@ module Core
       end
 
       post_id = path_id(request.path_parameters[:post_id])
+      raise ActiveRecord::RecordNotFound if post_id >= 2**31
+
       with_library_actor do
         post = Post.lock.find(post_id)
         raise ActiveRecord::RecordNotFound unless readable_post?(post)

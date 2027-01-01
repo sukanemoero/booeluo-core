@@ -43,7 +43,7 @@ module Core
       result = mutate(fields + %w[idempotency_key], required: required_fields + %w[idempotency_key]) do |body|
         key = body["idempotency_key"]
         raise Registry::Invalid unless key.is_a?(String) && key.match?(/\A[a-zA-Z0-9._:-]{1,128}\z/)
-        digest = Digest::SHA256.hexdigest(JSON.generate(body.sort.to_h))
+        digest = Digest::SHA256.hexdigest(JSON.generate(canonicalize(body)))
         row = owned.find_or_initialize_by(request_key: Digest::SHA256.hexdigest(key))
         if row.persisted?
           raise Collection::KeyConflict unless row.request_digest == digest
@@ -82,6 +82,17 @@ module Core
 
     def required_fields
       fields - %w[cover_post_id]
+    end
+
+    def canonicalize(value)
+      case value
+      when Hash
+        value.transform_keys(&:to_s).sort.to_h { |k, v| [k, canonicalize(v)] }
+      when Array
+        value.map { |item| canonicalize(item) }
+      else
+        value
+      end
     end
   end
 end

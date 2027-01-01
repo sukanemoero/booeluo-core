@@ -6,7 +6,7 @@ module Core
     KEYS = (%w[tags sort collection rating] + ADVANCED_KEYS).freeze
     DIMENSIONS = { "min_width" => :width, "min_height" => :height }.freeze
     TERMS = %w[tags exclude].freeze
-    TAG = /\A[\p{L}\p{M}\p{N}_()\-]{1,80}\z/
+    TAG = /\A[\p{L}\p{M}\p{N}_():\-]{1,80}\z/
     OPTIONS = {
       "match" => %w[exact contains], "sort" => %w[newest oldest],
       "collection" => %w[all favorites], "rating" => %w[s q e]
