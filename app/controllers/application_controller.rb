@@ -35,6 +35,14 @@ class ApplicationController < ActionController::Base
       end
     end
 
+    def isolate_legacy_actor
+      keys = %w[danbooru-user danbooru-user_id danbooru-ip_addr danbooru-ip_addr_seed]
+      previous = keys.to_h { |key| [key, Thread.current[key]] }
+      yield
+    ensure
+      previous.each { |key, value| Thread.current[key] = value }
+    end
+
     def set_current_user
       @current_user = Core::Session.resolve(session[:core_token]) || AnonymousUser.instance
 
@@ -152,6 +160,9 @@ class ApplicationController < ActionController::Base
   include ParamsHelper
   # local_addresses.clear
 
+  # Legacy model callbacks read these thread locals. A pooled thread can
+  # subsequently serve the bearer API, including after an exception.
+  around_action :isolate_legacy_actor
   before_action :set_current_user
   before_action :mini_profiler_check if Rails.env.development?
   before_action :limit_api

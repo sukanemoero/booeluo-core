@@ -2,6 +2,8 @@
 require "minitest/autorun"
 require "rack/mock"
 require "stringio"
+require_relative "preferences"
+require_relative "collections"
 
 class CoreMediaV12Acceptance < Minitest::Test
   PNG = Base64.strict_decode64("iVBORw0KGgoAAAANSUhEUgAAABQAAAAeCAIAAACjcKk8AAAAIklEQVR4nGP8//8/A7mAiWydo5pHNY9qHtU8qnlU8xDQDAA1eAM5pHzkHQAAAABJRU5ErkJggg==").freeze
@@ -89,6 +91,127 @@ class CoreMediaV12Acceptance < Minitest::Test
     assert_equal [5, 4, 3], newest.map(&:id)
     oldest = controller.send(:visible_post_window, scope, 2, true) { |row| row.id >= 39 }
     assert_equal [39, 40], oldest.map(&:id)
+  end
+
+  def test_favorite_sets_caller_state_without_mutating_legacy_votes
+    post = library_post("gallery_favorite")
+    legacy = library_post("gallery_legacy_favorite")
+    other = Core::AccountOperator.new(operator_ref: "synthetic", evidence_ref: "media:other")
+      .provision!(name: "media_other", issuer: @issuer, subject: "media-other-sub").user
+    PostVote.create!(user_id: other.id, post_id: post.id, score: 2)
+    PostVote.create!(user_id: @user.id, post_id: post.id, score: 1)
+    PostVote.create!(user_id: @user.id, post_id: legacy.id, score: 3)
+    post.recalculate_score
+    legacy.recalculate_score
+    votes_before = PostVote.where(post_id: [post.id, legacy.id]).order(:id).pluck(:id, :score, :updated_at)
+    scores_before = Post.where(id: [post.id, legacy.id]).order(:id).pluck(:score)
+
+    assert_equal true, library_read("/posts/#{legacy.id}").fetch("is_favorite")
+    2.times do
+      response = set_favorite(post, { favorite: true })
+      assert_equal 200, response.status, response.body
+      assert_equal({ "post_id" => post.id, "is_favorite" => true }, JSON.parse(response.body))
+    end
+    assert_equal true, library_read("/posts/#{post.id}").fetch("is_favorite")
+    assert_equal false, library_read("/posts/#{post.id}", subject: "media-other-sub").fetch("is_favorite")
+    favorites = library_read("/posts?collection=favorites")
+    assert_equal [legacy.id, post.id], favorites.fetch("items").pluck("id")
+    assert_equal [true, true], favorites.fetch("items").pluck("is_favorite")
+
+    read_only = set_favorite(post, { favorite: false }, scope: "core.library.read")
+    assert_equal 401, read_only.status, read_only.body
+    assert_equal 422, set_favorite(post, { favorite: "false" }).status
+    assert_equal true, library_read("/posts/#{post.id}").fetch("is_favorite")
+    assert_equal 200, set_favorite(post, { favorite: false }).status
+    2.times { assert_equal 200, set_favorite(legacy, { favorite: false }).status }
+    assert_equal false, library_read("/posts/#{legacy.id}").fetch("is_favorite")
+    assert_empty library_read("/posts?collection=favorites").fetch("items")
+    assert_equal votes_before, PostVote.where(post_id: [post.id, legacy.id]).order(:id).pluck(:id, :score, :updated_at)
+    assert_equal scores_before, Post.where(id: [post.id, legacy.id]).order(:id).pluck(:score)
+
+    held = library_post("gallery_held", user: other, is_held: true)
+    assert_equal 404, set_favorite(held, { favorite: true }).status
+    Post.where(id: post.id).update_all(status: "deleted")
+    assert_equal 404, set_favorite(post, { favorite: true }).status
+  end
+
+  def test_post_filters_apply_before_keyset_paging_and_preserve_contains_default
+    cat = library_post("filtercat", width: 400, height: 600)
+    library_post("filtercat_ears", width: 400, height: 600)
+    library_post("filtercat filterdog", width: 400, height: 600)
+    library_post("filtercat", width: 399, height: 600)
+    library_post("filtercat", width: 400, height: 599)
+    library_post("filtercat", width: 400, height: 600, rating: "q")
+    last_cat = library_post("filtercat", width: 800, height: 900)
+    PostVote.create!(user_id: @user.id, post_id: cat.id, score: 3)
+    PostVote.create!(user_id: @user.id, post_id: last_cat.id, score: 3)
+
+    query = "tags=filtercat&match=exact&exclude=filterdog&min_width=400&min_height=600&rating=s&sort=oldest&limit=1"
+    page = library_read("/posts?#{query}")
+    assert_equal true, page.fetch("filters_applied")
+    assert_equal [cat.id], page.fetch("items").pluck("id")
+    assert_equal cat.id.to_s, page.fetch("next")
+    page = library_read("/posts?#{query}&after=#{page.fetch('next')}")
+    assert_equal [last_cat.id], page.fetch("items").pluck("id")
+    assert_nil page.fetch("next")
+    assert_equal [cat.id], library_read("/posts?#{query}&collection=favorites").fetch("items").pluck("id")
+
+    legacy = library_read("/posts?tags=filtercat")
+    refute legacy.key?("filters_applied")
+    assert_includes legacy.fetch("items").flat_map { |item| item.fetch("tags") }, "filtercat_ears"
+    contains = library_read("/posts?tags=filtercat&match=contains&exclude=dog")
+    assert_includes contains.fetch("items").flat_map { |item| item.fetch("tags") }, "filtercat_ears"
+    refute_includes contains.fetch("items").flat_map { |item| item.fetch("tags") }, "filterdog"
+    ["match=prefix", "match=exact&tags=order%3Aid", "exclude=-dog", "min_width=0", "min_height%5Bx%5D=40"].each do |invalid|
+      response = @http.get("https://core.invalid/core/v1/posts?#{invalid}",
+        "HTTP_AUTHORIZATION" => "Bearer #{api_token('core.library.read')}")
+      assert_equal 400, response.status, response.body
+      assert_equal "invalid_post_filter", JSON.parse(response.body).dig("error", "code")
+    end
+  end
+
+  def test_saved_post_filters_are_validated_without_request_parameters
+    assert_equal({ "tags" => "あおい_空 山", "match" => "exact", "min_width" => 400 },
+      Core::PostFilters.validate!({ tags: "  あおい_空  山 ", match: "exact", min_width: 400 }))
+
+    [
+      { tags: "night\nblue" }, { tags: "night*" }, { tags: "a b c d e f", exclude: "g" },
+      { tags: "x" * 81 }, { tags: (["x" * 80] * 4).join(" ") }, { tags: "landscape -duplicate" },
+      { rating: "all" }, { match: nil }, { min_height: 100_001 }, { min_height: 2.5 },
+      { tags: ["cat"] }, { limit: 20 }, { after: "12" }, { provider: "fixture" },
+      { tags: "cat", "tags" => "dog" }, []
+    ].each do |invalid|
+      assert_raises(Core::PostFilters::Invalid) { Core::PostFilters.validate!(invalid) }
+    end
+  end
+
+  def test_tag_lookup_deduplicates_approved_aliases_and_uses_visible_counts_and_categories
+    post = library_post("copyright:gallery_night character:gallery_cast artist:gallery_artist")
+    tag = Tag.find_by!(name: "gallery_night")
+    TagAlias.create!(name: "夜景", alias_id: tag.id)
+    TagAlias.create!(name: "夜空", alias_id: tag.id)
+    TagAlias.create!(name: "gallery_night_sky", alias_id: tag.id)
+    TagAlias.create!(name: "夜色", alias_id: tag.id, is_pending: true)
+    hidden = library_post("gallery_night gallery_hidden_tag")
+    tag_for_hidden = Tag.find_by!(name: "gallery_hidden_tag")
+    TagAlias.create!(name: "夜隠", alias_id: tag_for_hidden.id)
+    visibility = CONFIG.fetch("can_see_post")
+    CONFIG["can_see_post"] = ->(_user, row) { row.id != hidden.id }
+
+    matches = library_read("/tags?#{URI.encode_www_form(q: '夜', limit: 20)}")
+    assert_nil matches.fetch("next")
+    assert_equal [{
+      "id" => tag.id, "name" => "gallery_night", "tag_type" => CONFIG["tag_types"]["Copyright"],
+      "post_count" => 1, "aliases" => ["gallery_night_sky", "夜景", "夜空"]
+    }], matches.fetch("items")
+    assert_equal [tag.id], library_read("/tags?q=gallery_night").fetch("items").pluck("id")
+    assert_equal 1, library_read("/tags?q=gallery_night&limit=1").fetch("items").size
+    assert_empty library_read("/tags?#{URI.encode_www_form(q: '夜色')}").fetch("items")
+    expected = { "gallery_night" => "copyright", "gallery_cast" => "character", "gallery_artist" => "artist" }
+    assert_equal expected, library_read("/posts/#{post.id}").fetch("tag_types")
+    assert_equal expected, library_read("/posts?tags=gallery_cast").dig("items", 0, "tag_types")
+  ensure
+    CONFIG["can_see_post"] = visibility if visibility
   end
 
   def test_bearer_ingestion_original_readback_and_additive_writeback
@@ -500,13 +623,54 @@ class CoreMediaV12Acceptance < Minitest::Test
     assert_equal true, JSON.parse(check_res.body).fetch("authorized")
 
     # Deleting secondary post invalidates the two-image Compare authorization!
-    Post.where(id: p2).update_all(status: "deleted")
+    @user.update_columns(level: User.get_user_level(:admin))
+    change = ->(path, fields) {
+      result = @http.post("https://core.invalid/core/v1/#{path}",
+        "HTTP_AUTHORIZATION" => "Bearer #{api_token('core.library.write')}",
+        "CONTENT_TYPE" => "application/json", input: JSON.generate(fields))
+      assert_equal 200, result.status, result.body
+      JSON.parse(result.body)
+    }
+    entry = change.call("posts/#{p2}/soft-delete", reason: "compare fixture", idempotency_key: "compare-delete")
     check_after = @http.post("https://core.invalid/core/v1/execution-authorization/check",
       "puma.peercert" => cert, "CONTENT_TYPE" => "application/json", input: JSON.generate(auth_payload))
     assert_equal false, JSON.parse(check_after.body).fetch("authorized")
+    original = "https://core.invalid/core/v1/execution-media/#{job_id}/original"
+    assert_equal 404, @http.get(original, "puma.peercert" => cert).status
+    change.call("trash/#{p2}/restore", generation: entry.fetch("generation"))
+    # Restoring the bytes cannot revive either half of the old grant.
+    assert_equal 404, @http.get(original, "puma.peercert" => cert).status
+    assert_equal 404, @http.get("#{original}?slot=secondary", "puma.peercert" => cert).status
+    restored = @http.post("https://core.invalid/core/v1/execution-authorization/check",
+      "puma.peercert" => cert, "CONTENT_TYPE" => "application/json", input: JSON.generate(auth_payload))
+    assert_equal false, JSON.parse(restored.body).fetch("authorized")
   end
 
   private
+
+  def library_post(tags, user: @user, **attributes)
+    # Metadata-only fixture in the disposable database. Run normal tag
+    # assignment on the existing row without publishing synthetic media.
+    id = Post.insert!({
+      user_id: user.id, ip_addr: "127.0.0.1", md5: SecureRandom.hex(16), file_ext: "png", rating: "s"
+    }.merge(attributes), returning: [:id]).rows.first.first
+    post = Post.find(id)
+    post.update!(tags: tags, updater_user_id: user.id, updater_ip_addr: "127.0.0.1")
+    post.reload
+  end
+
+  def library_read(path, subject: "media-sub")
+    response = @http.get("https://core.invalid/core/v1#{path}",
+      "HTTP_AUTHORIZATION" => "Bearer #{api_token('core.library.read', subject: subject)}")
+    assert_equal 200, response.status, response.body
+    JSON.parse(response.body)
+  end
+
+  def set_favorite(post, attributes, scope: "core.library.write")
+    @http.post("https://core.invalid/core/v1/posts/#{post.id}/favorite",
+      "HTTP_AUTHORIZATION" => "Bearer #{api_token(scope)}",
+      "CONTENT_TYPE" => "application/json", input: JSON.generate(attributes))
+  end
 
   def api_token(scope, subject: "media-sub", acr: "aal2")
     now = Time.now.to_i

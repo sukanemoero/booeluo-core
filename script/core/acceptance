@@ -42,6 +42,7 @@ db psql -Xq -v ON_ERROR_STOP=1 -h /socket -U coretest -d core_acceptance -c "
     VALUES (1701, 'core_legacy', 'core_legacy', 'synthetic-disabled', 20);
   INSERT INTO posts (id, user_id, created_at, md5, ip_addr)
     VALUES (1702, 1701, now(), 'synthetic-fixture', '192.0.2.2');
+  INSERT INTO table_data (name, row_count) VALUES ('posts', 1);
   INSERT INTO post_votes (id, user_id, post_id, score, updated_at)
     VALUES (1703, 1701, 1702, 3, now());
 "
@@ -69,7 +70,8 @@ db psql -Xq -v ON_ERROR_STOP=1 -h /socket -U coretest -d core_acceptance -c "
     bundle exec rails runner test/core/registry.rb
     bundle exec rails runner test/core/execution.rb
     bundle exec rails runner test/core/ingestion.rb
-    bundle exec rails runner test/core/media_v12.rb
+    bundle exec rails runner test/core/trash.rb
+    bundle exec rails runner test/core/library_concurrency.rb --name test_library_concurrent_writes
     bundle exec rails runner test/core/app_plane.rb
     sh test/core/puma_mtls.sh
   '
@@ -102,6 +104,21 @@ db createdb -h /socket -U coretest core_restored
 "$podman" exec -i "$pg" pg_restore -h /socket -U coretest -d core_restored --exit-on-error < "$scratch/core.dump"
 test "$(legacy_rows core_restored)" = "1701|1702|1703|3"
 test "$(db psql -XAt -h /socket -U coretest -d core_restored -c "SELECT count(*) FROM schema_migrations WHERE version LIKE '2026122200000%'")" = "2"
+for database in core_acceptance core_restored; do
+  preserved=$(db psql -XAt -v ON_ERROR_STOP=1 -h /socket -U coretest -d "$database" -c "
+    SELECT count(*) FROM core_trash_entries t
+      JOIN posts p ON p.id = t.post_id
+      JOIN core_preferences pref ON pref.user_id = t.deleted_by_id
+      JOIN core_collections c ON c.user_id = t.deleted_by_id AND c.kind = 'manual'
+        AND c.generation = 2 AND cardinality(c.post_ids) = 3 AND p.id = ANY(c.post_ids)
+      JOIN core_ingestions i ON i.post_id = p.id
+      WHERE t.restored_at IS NOT NULL AND t.generation = 2 AND pref.generation = 2
+        AND p.status::text = t.previous_status AND i.sha256 = encode(sha256(i.original), 'hex')
+        AND i.preview_sha256 = encode(sha256(i.preview), 'hex');
+  ")
+  test "$preserved" = 1
+done
+echo "Restored publication checksums, moderation, trash history, collection and preferences survived dump/restore."
 echo "Legacy user, post and favorite vote survived migration and dump/restore."
 if [ -n "${CORE_INGESTION_WORKER_IMAGE:-}" ]; then
   for database in core_acceptance core_restored; do
