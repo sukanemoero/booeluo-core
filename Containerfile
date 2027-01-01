@@ -33,6 +33,8 @@ FROM base AS runtime
 COPY --from=build /opt/bundle /opt/bundle
 COPY . .
 COPY --from=build /app/public/assets /app/public/assets
+ARG BOOELUO_BUILD_COMMIT=""
+RUN printf '%s' "$BOOELUO_BUILD_COMMIT" > /app/config/build-commit
 USER 1000:1000
 ENTRYPOINT ["/app/script/core/runtime"]
 CMD ["bundle", "exec", "puma", "-C", "config/puma.rb"]

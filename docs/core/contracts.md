@@ -7,7 +7,9 @@ The native management UI uses the same account and resource policies.
 
 Read `ux_features` on capabilities before using an extension. A missing or false
 flag disables that extension. Flags do not confer permission. Build metadata
-is nullable; the server does not infer a deployment from its filesystem.
+is nullable. Published Core images include the exact checkout commit in
+a read-only build stamp. The authenticated endpoint accepts only a complete
+40- or 64-digit lowercase hexadecimal ID. A missing stamp leaves it unknown.
 
 * Preferences, favorites and collections require an active member and the
   library read/write scope (or a session with CSRF on writes). Preference

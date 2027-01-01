@@ -1,3 +1,5 @@
+require "tempfile"
+
 # Reuse the signed bearer and isolated ingestion fixtures.
 class CoreMediaV12Acceptance < Minitest::Test
   def personal_request(method, path, body = nil, subject: "media-sub", scope: nil)
@@ -5,6 +7,20 @@ class CoreMediaV12Acceptance < Minitest::Test
     headers = { "HTTP_AUTHORIZATION" => "Bearer #{token}" }
     headers.merge!("CONTENT_TYPE" => "application/json", input: JSON.generate(body)) if body
     @http.public_send(method, "https://core.invalid/core/v1#{path}", headers)
+  end
+
+  def test_build_metadata_accepts_only_complete_commit_ids
+    Tempfile.create("core-build") do |file|
+      ["a" * 40, "b" * 64, "dev", "f" * 65, ""].each do |value|
+        File.binwrite(file.path, value)
+        actual = Core::PreferencesController.build_commit(file.path)
+        if [40, 64].include?(value.size)
+          assert_equal value, actual
+        else
+          assert_nil actual
+        end
+      end
+    end
   end
 
   def test_personal_preferences_are_scoped_and_versioned

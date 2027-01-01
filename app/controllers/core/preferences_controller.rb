@@ -1,7 +1,15 @@
 module Core
   class PreferencesController < PersonalController
+    def self.build_commit(path = Rails.root.join("config/build-commit"))
+      value = File.binread(path, 65)
+      value if value&.match?(/\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/)
+    rescue SystemCallError
+      nil
+    end
+
     def build_info
-      render json: { component: "core", version: nil, commit: nil, channel: nil, built_at: nil }
+      response.headers["Cache-Control"] = "no-store"
+      render json: { component: "core", version: nil, commit: self.class.build_commit, channel: nil, built_at: nil }
     end
 
     def show
