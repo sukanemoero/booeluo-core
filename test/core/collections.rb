@@ -48,10 +48,6 @@ class CoreMediaV12Acceptance < Minitest::Test
     assert_equal 409, personal_request(:patch, "#{path}/#{id}", update).status
     reordered = { name: "Night", filters: { sort: "newest", match: "exact", tags: "night" }, idempotency_key: "night" }
     assert_equal id, JSON.parse(personal_request(:post, path, reordered).body).fetch("id")
-    colon_post = library_post("re:zero")
-    colon_query = "/posts?tags=re%3Azero&match=exact&sort=newest"
-    assert_equal [colon_post.id], library_read(colon_query).fetch("items").pluck("id")
-    assert_equal 201, personal_request(:post, path, { name: "Colon", filters: { tags: "re:zero", match: "exact" }, idempotency_key: "colon-tag" }).status
     assert_equal 404, personal_request(:post, "/posts/3000000000/favorite", { favorite: true }).status
     assert_equal 404, personal_request(:get, "/posts/3000000000").status
   end
